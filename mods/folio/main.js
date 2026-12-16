@@ -56,7 +56,7 @@ export function normPathKey(raw) {
   return s;
 }
 
-export function extractArgvSessionHint(argv) {
+export function extractArgvSessionHint(argv, fgName = "") {
   if (!Array.isArray(argv)) return "";
   const flags = new Set([
     "--resume",
@@ -79,9 +79,11 @@ export function extractArgvSessionHint(argv) {
     if (v.endsWith(".jsonl")) v = v.slice(0, -6);
     return SAFE_SESSION_ID_RE.test(v) ? v : "";
   };
-  for (let i = 0; i < argv.length; i++) {
-    const a = String(argv[i] ?? "").trim();
+  const agentArgs = sliceAgentArgsAfterEntrypoint(argv, fgName);
+  for (let i = 0; i < agentArgs.length; i++) {
+    const a = String(agentArgs[i] ?? "").trim();
     if (!a) continue;
+    if (a === "--") break;
     const eq = a.indexOf("=");
     if (eq > 0) {
       const f = a.slice(0, eq);
@@ -90,8 +92,8 @@ export function extractArgvSessionHint(argv) {
         if (hit) return hit;
       }
     }
-    if ((flags.has(a) || (i > 0 && a === "resume")) && i + 1 < argv.length) {
-      const hit = cleanToken(argv[i + 1], a === "--restore" || a === "--session");
+    if ((flags.has(a) || a === "resume") && i + 1 < agentArgs.length) {
+      const hit = cleanToken(agentArgs[i + 1], a === "--restore" || a === "--session");
       if (hit) return hit;
     }
   }
@@ -2011,7 +2013,68 @@ const DENO_NON_AGENT_SUBCOMMANDS = new Set([
   "doc",
   "completions",
 ]);
-const CLI_SHIM_DIRS = new Set(["bin", "sbin", ".bin", "npm", "shims"]);
+const AGENT_PACKAGE_SPECS = [
+  {
+    kind: "agy",
+    pkgRe: "(?:@google\\/)?antigravity(?:-cli)?",
+    entryRe: /^(?:(?:dist|bin)\/)?(?:cli|index|agy|antigravity(?:-cli)?)\.[cm]?js$|^bin\/(?:agy|antigravity(?:-cli)?)(?:\.exe)?$/,
+  },
+  {
+    kind: "claude",
+    pkgRe: "@anthropic-ai\\/claude-code",
+    entryRe: /^(?:(?:dist\/)?cli\.[cm]?js|bin\/claude(?:-code)?(?:\.(?:[cm]?js|exe))?)$/,
+  },
+  {
+    kind: "codex",
+    pkgRe: "@openai\\/codex(?:-(?:linux|darwin|win32)-(?:x64|arm64))?",
+    entryRe: /^(?:bin\/codex(?:-cli|-tui)?(?:\.(?:[cm]?js|exe))?|(?:dist\/)?cli\.[cm]?js|vendor\/[^/]+\/(?:bin|codex)\/codex(?:\.exe)?)$/,
+  },
+  {
+    kind: "pi",
+    pkgRe: "(?:@mariozechner\\/)?pi-coding-agent",
+    entryRe: /^(?:(?:dist\/)?cli\.[cm]?js|bin\/pi(?:-coding-agent)?(?:\.(?:[cm]?js|exe))?)$/,
+  },
+  {
+    kind: "omp",
+    pkgRe: "(?:@can1357\\/)?oh-my-pi",
+    entryRe: /^(?:bin\/(?:oh-my-pi|omp)(?:\.(?:[cm]?js|exe))?|(?:dist\/)?cli\.[cm]?js)$/,
+  },
+].map((spec) => ({
+  ...spec,
+  npmSpecRe: new RegExp(`^npm:${spec.pkgRe}(?:@[^/]+)?(?:\\/(.+))?$`),
+  nodeModulesRe: new RegExp(`^(?:.*\\/)?node_modules\\/${spec.pkgRe}\\/(.+)$`),
+  denoNpmCacheRe: new RegExp(`^(?:.*\\/)?npm\\/[^/]+\\/${spec.pkgRe}\\/[^/]+\\/(.+)$`),
+  bunCacheRe: new RegExp(`^(?:.*\\/)?\\.bun\\/install\\/cache\\/${spec.pkgRe}@[^/]+\\/(.+)$`),
+}));
+
+function isInstalledCliShimDir(dirPath) {
+  if (!dirPath) return false;
+  if (/(?:^|\/)node_modules\/\.bin$/.test(dirPath)) return true;
+  if (
+    /^\/(?:usr\/local\/s?bin|usr\/s?bin|s?bin|opt\/homebrew\/bin|opt\/local\/bin|snap\/bin|home\/linuxbrew\/\.linuxbrew\/bin|run\/current-system\/sw\/bin|nix\/store\/[^/]+\/bin)$/.test(
+      dirPath
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:(?:\/mnt\/)?[a-z]:|\/mnt\/[a-z])\/program files(?: \(x86\))?\/(?:nodejs|antigravity|claude)(?:\/bin)?$/.test(
+      dirPath
+    )
+  ) {
+    return true;
+  }
+  const homeMatch = dirPath.match(
+    /^(?:~|\/home\/[^/]+|\/users\/[^/]+|\/root|(?:\/mnt\/)?[a-z]:\/users\/[^/]+|\/mnt\/[a-z]\/users\/[^/]+)\/(.+)$/
+  );
+  if (homeMatch) {
+    const relDir = homeMatch[1];
+    return /^(?:\.(?:local|npm-global|npm-packages|bun|volta|yarn|cargo|nix-profile)\/bin|\.nvm\/versions\/node\/[^/]+\/bin|(?:\.fnm|\.local\/share\/fnm)\/node-versions\/[^/]+\/installation\/bin|(?:\.asdf|\.local\/share\/mise|scoop)\/shims|\.local\/share\/pnpm|library\/pnpm|appdata\/roaming\/npm|appdata\/local\/pnpm|appdata\/local\/(?:agy\/bin|programs\/(?:antigravity|claude)(?:\/bin)?))$/.test(
+      relDir
+    );
+  }
+  return false;
+}
 
 function stripBinStem(rawNameOrPath, allowScriptExt = true) {
   if (typeof rawNameOrPath !== "string" || !rawNameOrPath.trim()) return "";
@@ -2047,36 +2110,49 @@ function matchScriptAgentPath(rawScript) {
     try {
       norm = decodeURIComponent(norm);
     } catch {}
+    norm = norm.replace(/^\/([a-zA-Z]:[\\/])/, "$1");
   }
-  norm = norm.replace(/\\/g, "/");
+  norm = norm
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/")
+    .replace(/\/+$/, "")
+    .replace(/^(?:\.\/)+/, "");
   const lower = norm.toLowerCase();
+  if (!lower || /(?:^|\/)\.\.?(?:\/|$)/.test(lower)) return "";
 
-  // 1. Deno / Bun `npm:<pkg>` specifiers
-  if (/^npm:(?:@google\/)?antigravity(?:-cli)?(?:@[^/]+)?(?:\/|$)/.test(lower)) return "agy";
-  if (/^npm:@anthropic-ai\/claude-code(?:@[^/]+)?(?:\/|$)/.test(lower)) return "claude";
-  if (/^npm:@openai\/codex(?:@[^/]+)?(?:\/|$)/.test(lower)) return "codex";
-  if (/^npm:(?:@mariozechner\/)?pi-coding-agent(?:@[^/]+)?(?:\/|$)/.test(lower)) return "pi";
-  if (/^npm:oh-my-pi(?:@[^/]+)?(?:\/|$)/.test(lower)) return "omp";
+  // 1. Deno / Bun `npm:<pkg>` specifiers (default bin or exact CLI entrypoint subpath only)
+  for (const spec of AGENT_PACKAGE_SPECS) {
+    const m = lower.match(spec.npmSpecRe);
+    if (m) {
+      return !m[1] || spec.entryRe.test(m[1]) ? spec.kind : "";
+    }
+  }
 
-  // 2. Installed package paths strictly anchored under `/node_modules/` or Deno's `/npm/<registry>/` cache
-  // (never matches ordinary user folders like `/workspace/codex/report.js`)
-  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/(?:@google\/)?antigravity(?:-cli)?\/.+/.test(lower)) return "agy";
-  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/@anthropic-ai\/claude-code\/.+/.test(lower)) return "claude";
-  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/@openai\/codex\/.+/.test(lower)) return "codex";
-  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/(?:@mariozechner\/)?pi-coding-agent\/.+/.test(lower)) return "pi";
-  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/oh-my-pi\/.+/.test(lower)) return "omp";
+  // 2. Installed package directories under `node_modules/`, Deno `npm/<registry>/`, or Bun cache
+  // (strictly matches known CLI entrypoints, rejecting scripts like `examples/report.js`)
+  for (const spec of AGENT_PACKAGE_SPECS) {
+    const m =
+      lower.match(spec.nodeModulesRe) ||
+      lower.match(spec.denoNpmCacheRe) ||
+      lower.match(spec.bunCacheRe);
+    if (m) {
+      return spec.entryRe.test(m[1]) ? spec.kind : "";
+    }
+  }
 
-  // 3. Installed CLI bin/shim paths (e.g. `/usr/local/bin/codex`, `~/.local/bin/omp`, `.../bin/codex.js`)
-  if (!lower.includes("/")) return "";
-  const parts = lower.split("/").filter(Boolean);
-  if (parts.length < 2) return "";
-  const fileName = parts[parts.length - 1];
-  const parentDir = parts[parts.length - 2];
-  if (!CLI_SHIM_DIRS.has(parentDir)) return "";
-  return matchDirectAgentStem(stripBinStem(fileName, true));
+  // 3. Actual installed OS / package-manager CLI shim paths (non-JS shim filenames only;
+  // rejects arbitrary project `bin/codex.js` or `/workspace/proj/bin/codex`)
+  const slashIdx = lower.lastIndexOf("/");
+  if (slashIdx <= 0) return "";
+  const dirPath = lower.slice(0, slashIdx);
+  const fileName = lower.slice(slashIdx + 1);
+  if (!fileName || /\.(?:mjs|cjs|js|ts)$/i.test(fileName)) return "";
+  if (fileName.includes(".") && !/\.(?:exe|cmd|bat|ps1)$/i.test(fileName)) return "";
+  if (!isInstalledCliShimDir(dirPath)) return "";
+  return matchDirectAgentStem(stripBinStem(fileName, false));
 }
 
-function extractRuntimeEntrypoint(runtime, argv) {
+function extractRuntimeEntrypointInfo(runtime, argv) {
   const valueFlags =
     runtime === "bun"
       ? BUN_VALUE_FLAGS
@@ -2091,13 +2167,13 @@ function extractRuntimeEntrypoint(runtime, argv) {
     if (tok === "--") {
       for (let j = i + 1; j < argv.length; j++) {
         const nextTok = String(argv[j] ?? "").trim();
-        if (nextTok) return nextTok;
+        if (nextTok) return { entry: nextTok, index: j };
       }
-      return "";
+      return { entry: "", index: -1 };
     }
     const flagName = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
-    if (RUNTIME_ABORT_FLAGS.has(flagName)) return "";
-    if ((runtime === "node" || runtime === "nodejs") && flagName === "-c") return "";
+    if (RUNTIME_ABORT_FLAGS.has(flagName)) return { entry: "", index: -1 };
+    if ((runtime === "node" || runtime === "nodejs") && flagName === "-c") return { entry: "", index: -1 };
     if (!tok.includes("=") && valueFlags.has(tok)) {
       i += 1;
       continue;
@@ -2109,12 +2185,40 @@ function extractRuntimeEntrypoint(runtime, argv) {
         consumedRunSubcmd = true;
         continue;
       }
-      if (runtime === "bun" && BUN_NON_AGENT_SUBCOMMANDS.has(tok)) return "";
-      if (runtime === "deno" && DENO_NON_AGENT_SUBCOMMANDS.has(tok)) return "";
+      if (runtime === "bun" && BUN_NON_AGENT_SUBCOMMANDS.has(tok)) return { entry: "", index: -1 };
+      if (runtime === "deno" && DENO_NON_AGENT_SUBCOMMANDS.has(tok)) return { entry: "", index: -1 };
     }
-    return tok;
+    return { entry: tok, index: i };
   }
-  return "";
+  return { entry: "", index: -1 };
+}
+
+function extractRuntimeEntrypoint(runtime, argv) {
+  return extractRuntimeEntrypointInfo(runtime, argv).entry;
+}
+
+function sliceAgentArgsAfterEntrypoint(argv, fgName = "") {
+  if (!Array.isArray(argv) || argv.length === 0) return [];
+  const nameStem = stripBinStem(fgName, false);
+  const arg0Raw = String(argv[0] ?? "").trim();
+  const arg0Stem = stripBinStem(arg0Raw, false);
+  const runtime = JS_RUNTIME_NAMES.has(nameStem)
+    ? nameStem
+    : JS_RUNTIME_NAMES.has(arg0Stem)
+    ? arg0Stem
+    : "";
+  if (runtime) {
+    if (arg0Raw && !JS_RUNTIME_NAMES.has(arg0Stem)) {
+      return matchScriptAgentPath(arg0Raw) ? argv.slice(1) : [];
+    }
+    if (argv.length >= 2) {
+      const { entry, index } = extractRuntimeEntrypointInfo(runtime, argv);
+      if (!entry || index < 1 || !matchScriptAgentPath(entry)) return [];
+      return argv.slice(index + 1);
+    }
+    return [];
+  }
+  return argv.slice(1);
 }
 
 export function detectForegroundAgentKind(fgName, fgArgv) {
@@ -2482,7 +2586,7 @@ export default class FolioReader extends View {
         const fgArgv = agentPid > 0 && Array.isArray(info?.foreground?.argv)
           ? info.foreground.argv
           : [];
-        const argvHint = extractArgvSessionHint(fgArgv);
+        const argvHint = agentPid > 0 ? extractArgvSessionHint(fgArgv, fgName) : "";
         const fgCwd = String(info?.foreground?.cwd || info?.cwd || "");
         return {
           agentPid,
