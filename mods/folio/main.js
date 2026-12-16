@@ -399,7 +399,7 @@ def read_bounded_json(path, max_bytes=16384):
         return None
 
 # Bounded byte-chunk header reader: never reads an unbounded multi-MB single line into memory
-def head_lines(path, count=25, max_bytes=65536, max_line=65536):
+def head_lines(path, count=25, max_bytes=65536, max_line=524288):
     try:
         with open(path, "rb") as fp:
             raw = fp.read(max_bytes + 1)
@@ -605,47 +605,61 @@ def inspect_codex_file(f):
     real_f = safe_under_root(f, codex_root)
     if not real_f:
         return {"valid": False, "cwdMatch": False, "cand": None}
+    try:
+        fsize = os.path.getsize(real_f)
+    except Exception:
+        return {"valid": False, "cwdMatch": False, "cand": None}
     stem = os.path.splitext(os.path.basename(real_f))[0]
-    for line in head_lines(real_f, 10, max_bytes=16384):
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        if o.get("type") == "session_meta":
-            pl = o.get("payload") or {}
-            sid = str(pl.get("id") or stem).strip()
-            if not SAFE_ID_RE.match(sid):
-                return {"valid": False, "cwdMatch": False, "cand": None}
-            cwd_match = (norm_path(pl.get("cwd") or "") == target_cwd)
-            mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            return {
-                "valid": True,
-                "cwdMatch": cwd_match,
-                "cand": {"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Codex {fmt_mtime(mtime_ms)}"},
-            }
+    budgets = (16384, 524288) if fsize > 16384 else (16384,)
+    for bmax in budgets:
+        for line in head_lines(real_f, 10, max_bytes=bmax, max_line=524288):
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if o.get("type") == "session_meta":
+                pl = o.get("payload") or {}
+                sid = str(pl.get("id") or stem).strip()
+                if not SAFE_ID_RE.match(sid):
+                    return {"valid": False, "cwdMatch": False, "cand": None}
+                cwd_match = (norm_path(pl.get("cwd") or "") == target_cwd)
+                mtime_ms = int(os.path.getmtime(real_f) * 1000)
+                return {
+                    "valid": True,
+                    "cwdMatch": cwd_match,
+                    "cand": {"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Codex {fmt_mtime(mtime_ms)}"},
+                }
     return {"valid": False, "cwdMatch": False, "cand": None}
 
 def inspect_claude_file(f):
     real_f = safe_under_root(f, claude_root)
     if not real_f:
         return {"valid": False, "cwdMatch": False, "cand": None}
+    try:
+        fsize = os.path.getsize(real_f)
+    except Exception:
+        return {"valid": False, "cwdMatch": False, "cand": None}
     stem = os.path.splitext(os.path.basename(real_f))[0]
     seen_cwd = False
     cwd_match = False
     sid = stem
-    for line in head_lines(real_f, 30, max_bytes=32768):
-        if '"cwd"' not in line:
-            continue
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        raw_c = o.get("cwd")
-        if isinstance(raw_c, str) and raw_c.strip():
-            seen_cwd = True
-            cwd_match = (norm_path(raw_c) == target_cwd)
-            if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
-                sid = o["sessionId"].strip()
+    budgets = (32768, 524288) if fsize > 32768 else (32768,)
+    for bmax in budgets:
+        for line in head_lines(real_f, 30, max_bytes=bmax, max_line=524288):
+            if '"cwd"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            raw_c = o.get("cwd")
+            if isinstance(raw_c, str) and raw_c.strip():
+                seen_cwd = True
+                cwd_match = (norm_path(raw_c) == target_cwd)
+                if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
+                    sid = o["sessionId"].strip()
+                break
+        if seen_cwd:
             break
     if not seen_cwd:
         for line in tail_lines(real_f, 131072):
@@ -675,23 +689,29 @@ def inspect_pi_file(f):
     real_f = safe_under_root(f, pi_root)
     if not real_f:
         return {"valid": False, "cwdMatch": False, "cand": None}
+    try:
+        fsize = os.path.getsize(real_f)
+    except Exception:
+        return {"valid": False, "cwdMatch": False, "cand": None}
     stem = os.path.splitext(os.path.basename(real_f))[0]
-    for line in head_lines(real_f, 10, max_bytes=16384):
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        if o.get("type") == "session":
-            sid = str(o.get("id") or "").strip() or stem
-            if not SAFE_ID_RE.match(sid):
-                return {"valid": False, "cwdMatch": False, "cand": None}
-            cwd_match = (norm_path(o.get("cwd") or "") == target_cwd)
-            mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            return {
-                "valid": True,
-                "cwdMatch": cwd_match,
-                "cand": {"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"{kind.upper()} {fmt_mtime(mtime_ms)}"},
-            }
+    budgets = (16384, 524288) if fsize > 16384 else (16384,)
+    for bmax in budgets:
+        for line in head_lines(real_f, 10, max_bytes=bmax, max_line=524288):
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if o.get("type") == "session":
+                sid = str(o.get("id") or "").strip() or stem
+                if not SAFE_ID_RE.match(sid):
+                    return {"valid": False, "cwdMatch": False, "cand": None}
+                cwd_match = (norm_path(o.get("cwd") or "") == target_cwd)
+                mtime_ms = int(os.path.getmtime(real_f) * 1000)
+                return {
+                    "valid": True,
+                    "cwdMatch": cwd_match,
+                    "cand": {"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"{kind.upper()} {fmt_mtime(mtime_ms)}"},
+                }
     return {"valid": False, "cwdMatch": False, "cand": None}
 
 if kind == "agy":
@@ -871,12 +891,12 @@ def resolve_by_pid(pid):
                     continue
                 direct = inspect_direct_fd(t_real)
                 if direct is not None:
-                    if direct["valid"]:
-                        if direct["cwdMatch"]:
-                            add_cand(direct["cand"])
-                            hits[direct["cand"]["uid"]] = direct["cand"]
-                        else:
-                            conflict = True
+                    if direct["valid"] and direct["cwdMatch"]:
+                        add_cand(direct["cand"])
+                        hits[direct["cand"]["uid"]] = direct["cand"]
+                    else:
+                        # Recognized log FD could not be verified or belongs to another workspace -> require user confirmation
+                        conflict = True
                     continue
                 base = os.path.basename(t_real)
                 if kind == "agy" and base.endswith(".lock") and os.path.dirname(t_real) == pres_root:
@@ -1160,7 +1180,7 @@ function walk(dir, depth, matchFn, out = []) {
   return out;
 }
 
-function readHeadLines(file, maxBytes = 65536, maxLines = 25, maxLine = 65536) {
+function readHeadLines(file, maxBytes = 65536, maxLines = 25, maxLine = 524288) {
   let fd = null;
   try {
     const st = fs.statSync(file);
@@ -1355,22 +1375,27 @@ let allFiles = [];
 function inspectCodexFile(f, mtimeHint = 0) {
   const realF = safeUnderRoot(f, codexRoot);
   if (!realF) return { valid: false, cwdMatch: false, cand: null };
+  let fsize = 0;
+  try { fsize = fs.statSync(realF).size; } catch { return { valid: false, cwdMatch: false, cand: null }; }
   const stem = path.basename(realF, ".jsonl");
-  for (const line of readHeadLines(realF, 16384, 10)) {
-    try {
-      const o = JSON.parse(line);
-      if (o.type === "session_meta") {
-        const sid = String((o.payload && o.payload.id) || stem).trim();
-        if (!SAFE_ID_RE.test(sid)) return { valid: false, cwdMatch: false, cand: null };
-        const cwdMatch = (normPath(o.payload && o.payload.cwd) === targetCwd);
-        const mtimeMs = Math.trunc(mtimeHint || fs.statSync(realF).mtimeMs);
-        return {
-          valid: true,
-          cwdMatch,
-          cand: { uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Codex " + fmtMtime(mtimeMs) },
-        };
-      }
-    } catch {}
+  const budgets = fsize > 16384 ? [16384, 524288] : [16384];
+  for (const bmax of budgets) {
+    for (const line of readHeadLines(realF, bmax, 10, 524288)) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "session_meta") {
+          const sid = String((o.payload && o.payload.id) || stem).trim();
+          if (!SAFE_ID_RE.test(sid)) return { valid: false, cwdMatch: false, cand: null };
+          const cwdMatch = (normPath(o.payload && o.payload.cwd) === targetCwd);
+          const mtimeMs = Math.trunc(mtimeHint || fs.statSync(realF).mtimeMs);
+          return {
+            valid: true,
+            cwdMatch,
+            cand: { uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Codex " + fmtMtime(mtimeMs) },
+          };
+        }
+      } catch {}
+    }
   }
   return { valid: false, cwdMatch: false, cand: null };
 }
@@ -1378,21 +1403,27 @@ function inspectCodexFile(f, mtimeHint = 0) {
 function inspectClaudeFile(f, mtimeHint = 0) {
   const realF = safeUnderRoot(f, claudeRoot);
   if (!realF) return { valid: false, cwdMatch: false, cand: null };
+  let fsize = 0;
+  try { fsize = fs.statSync(realF).size; } catch { return { valid: false, cwdMatch: false, cand: null }; }
   const stem = path.basename(realF, ".jsonl");
   let cwdMatch = false;
   let seenCwd = false;
   let sid = stem;
-  for (const line of readHeadLines(realF, 32768, 30)) {
-    if (!line.includes('"cwd"')) continue;
-    try {
-      const o = JSON.parse(line);
-      if (typeof o.cwd === "string" && o.cwd.trim()) {
-        seenCwd = true;
-        cwdMatch = (normPath(o.cwd) === targetCwd);
-        if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
-        break;
-      }
-    } catch {}
+  const budgets = fsize > 32768 ? [32768, 524288] : [32768];
+  for (const bmax of budgets) {
+    for (const line of readHeadLines(realF, bmax, 30, 524288)) {
+      if (!line.includes('"cwd"')) continue;
+      try {
+        const o = JSON.parse(line);
+        if (typeof o.cwd === "string" && o.cwd.trim()) {
+          seenCwd = true;
+          cwdMatch = (normPath(o.cwd) === targetCwd);
+          if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
+          break;
+        }
+      } catch {}
+    }
+    if (seenCwd) break;
   }
   if (!seenCwd) {
     for (const line of readTailLines(realF, 131072)) {
@@ -1420,22 +1451,27 @@ function inspectClaudeFile(f, mtimeHint = 0) {
 function inspectPiFile(f, mtimeHint = 0) {
   const realF = safeUnderRoot(f, piRoot);
   if (!realF) return { valid: false, cwdMatch: false, cand: null };
+  let fsize = 0;
+  try { fsize = fs.statSync(realF).size; } catch { return { valid: false, cwdMatch: false, cand: null }; }
   const stem = path.basename(realF, ".jsonl");
-  for (const line of readHeadLines(realF, 16384, 10)) {
-    try {
-      const o = JSON.parse(line);
-      if (o.type === "session") {
-        const sid = (typeof o.id === "string" && o.id.trim()) ? o.id.trim() : stem;
-        if (!SAFE_ID_RE.test(sid)) return { valid: false, cwdMatch: false, cand: null };
-        const cwdMatch = (normPath(o.cwd) === targetCwd);
-        const mtimeMs = Math.trunc(mtimeHint || fs.statSync(realF).mtimeMs);
-        return {
-          valid: true,
-          cwdMatch,
-          cand: { uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: kind.toUpperCase() + " " + fmtMtime(mtimeMs) },
-        };
-      }
-    } catch {}
+  const budgets = fsize > 16384 ? [16384, 524288] : [16384];
+  for (const bmax of budgets) {
+    for (const line of readHeadLines(realF, bmax, 10, 524288)) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "session") {
+          const sid = (typeof o.id === "string" && o.id.trim()) ? o.id.trim() : stem;
+          if (!SAFE_ID_RE.test(sid)) return { valid: false, cwdMatch: false, cand: null };
+          const cwdMatch = (normPath(o.cwd) === targetCwd);
+          const mtimeMs = Math.trunc(mtimeHint || fs.statSync(realF).mtimeMs);
+          return {
+            valid: true,
+            cwdMatch,
+            cand: { uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: kind.toUpperCase() + " " + fmtMtime(mtimeMs) },
+          };
+        }
+      } catch {}
+    }
   }
   return { valid: false, cwdMatch: false, cand: null };
 }
@@ -1618,13 +1654,12 @@ function resolveByPid(pid) {
         try { tReal = fs.realpathSync(path.join(fdDir, n)); } catch { continue; }
         const direct = inspectDirectFd(tReal);
         if (direct !== null) {
-          if (direct.valid) {
-            if (direct.cwdMatch) {
-              addCand(direct.cand);
-              hits.set(direct.cand.uid, direct.cand);
-            } else {
-              conflict = true;
-            }
+          if (direct.valid && direct.cwdMatch) {
+            addCand(direct.cand);
+            hits.set(direct.cand.uid, direct.cand);
+          } else {
+            // Recognized log FD could not be verified or belongs to another workspace -> require user confirmation
+            conflict = true;
           }
           continue;
         }
@@ -1858,30 +1893,92 @@ export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
   };
 }
 
-const SHELL_BINARY_RE = /^(?:bash|sh|zsh|fish|dash|ksh|csh|tcsh|nu|nushell|pwsh|powershell|cmd|elvish|xonsh)(?:\.exe)?$/i;
+const JS_RUNTIME_NAMES = new Set(["node", "nodejs", "bun", "deno"]);
+const RUNTIME_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-c", "--conditions"]);
+const RUNTIME_INLINE_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
 
-export function isShellBinary(rawNameOrPath) {
-  if (typeof rawNameOrPath !== "string" || !rawNameOrPath.trim()) return false;
+function stripBinStem(rawNameOrPath) {
+  if (typeof rawNameOrPath !== "string" || !rawNameOrPath.trim()) return "";
   const base = rawNameOrPath.trim().replace(/\\/g, "/").split("/").pop() || "";
-  return SHELL_BINARY_RE.test(base);
+  return base.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1|mjs|cjs|js)$/i, "");
 }
 
-// Only return a non-zero PID when `foreground.pid` is confirmed to be a live non-shell agent process (never a persistent shell rootPid)
-export function resolveConfirmedAgentPid(info) {
+function matchDirectAgentStem(stem) {
+  if (!stem) return "";
+  if (stem === "agy" || stem === "antigravity" || stem === "antigravity-cli") return "agy";
+  if (stem === "claude" || stem === "claude-code") return "claude";
+  if (
+    stem === "codex" ||
+    stem === "codex-cli" ||
+    stem === "codex-tui" ||
+    stem === "openai-codex" ||
+    /^codex-(?:x86_64|aarch64|arm64|i686|pc|apple|unknown)(?:[-_.]|$)/.test(stem)
+  ) {
+    return "codex";
+  }
+  if (stem === "pi" || stem === "pi-coding-agent") return "pi";
+  if (stem === "omp" || stem === "oh-my-pi") return "omp";
+  return "";
+}
+
+function matchScriptAgentPath(rawScript) {
+  if (typeof rawScript !== "string" || !rawScript.trim()) return "";
+  const direct = matchDirectAgentStem(stripBinStem(rawScript));
+  if (direct) return direct;
+  const norm = rawScript.trim().replace(/\\/g, "/").toLowerCase();
+  if (/(?:^|\/)(?:@google\/)?antigravity-cli(?:\/|$)/.test(norm)) return "agy";
+  if (/(?:^|\/)(?:@anthropic-ai\/)?claude-code(?:\/|$)/.test(norm)) return "claude";
+  if (/(?:^|\/)(?:@openai\/)?codex(?:\/|$)/.test(norm)) return "codex";
+  if (/(?:^|\/)pi-coding-agent(?:\/|$)/.test(norm)) return "pi";
+  if (/(?:^|\/)oh-my-pi(?:\/|$)/.test(norm)) return "omp";
+  return "";
+}
+
+export function detectForegroundAgentKind(fgName, fgArgv) {
+  const nameStem = stripBinStem(fgName);
+  const argv = Array.isArray(fgArgv) ? fgArgv : [];
+  const arg0Stem = argv.length > 0 ? stripBinStem(String(argv[0] ?? "")) : "";
+
+  const directFromName = matchDirectAgentStem(nameStem);
+  const directFromArg0 = matchDirectAgentStem(arg0Stem);
+  if (directFromName) {
+    if (directFromArg0 && directFromArg0 !== directFromName) return "";
+    return directFromName;
+  }
+  if (!nameStem && directFromArg0) {
+    return directFromArg0;
+  }
+
+  const isJsRuntime = JS_RUNTIME_NAMES.has(nameStem) || (!nameStem && JS_RUNTIME_NAMES.has(arg0Stem));
+  if (isJsRuntime && argv.length >= 2) {
+    for (let i = 1; i < argv.length; i++) {
+      const tok = String(argv[i] ?? "").trim();
+      if (!tok) continue;
+      if (tok === "--") break;
+      const flagName = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
+      if (RUNTIME_INLINE_FLAGS.has(flagName)) return "";
+      if (!tok.includes("=") && RUNTIME_VALUE_FLAGS.has(tok)) {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      return matchScriptAgentPath(tok);
+    }
+  }
+  return "";
+}
+
+// Strict allowlist check: only returns a non-zero PID when `foreground` positively identifies a recognized coding agent
+// (rejects shells AND arbitrary foreground commands like `git status`, `vim`, `python app.py`, `node server.js`, etc.)
+export function resolveConfirmedAgentPid(info, expectedAgentKind = "") {
   const fgPid = Number(info?.foreground?.pid || 0);
   if (!Number.isFinite(fgPid) || fgPid <= 0) return 0;
   const fgName = String(info?.foreground?.name || "");
-  const fgArg0 = Array.isArray(info?.foreground?.argv) && info.foreground.argv.length > 0
-    ? String(info.foreground.argv[0] || "")
-    : "";
-  if (isShellBinary(fgName) || (!fgName && isShellBinary(fgArg0))) {
-    return 0;
-  }
-  const rootPid = Number(info?.pid || 0);
-  const rootArg0 = Array.isArray(info?.argv) && info.argv.length > 0 ? String(info.argv[0] || "") : "";
-  if (rootPid > 0 && fgPid === rootPid && isShellBinary(rootArg0) && (!fgArg0 || isShellBinary(fgArg0))) {
-    return 0;
-  }
+  const fgArgv = Array.isArray(info?.foreground?.argv) ? info.foreground.argv : [];
+  const detectedKind = detectForegroundAgentKind(fgName, fgArgv);
+  if (!detectedKind) return 0;
+  const expected = typeof expectedAgentKind === "string" ? expectedAgentKind.trim().toLowerCase() : "";
+  if (expected && detectedKind !== expected) return 0;
   return Math.trunc(fgPid);
 }
 
@@ -2125,11 +2222,12 @@ export default class FolioReader extends View {
           if (target.terminal && target.agentKind && !this.isMachineUnavailable(target.machine)) {
             const reqSeqAtStart = this.reqSeq;
             const watchedTerminal = target.terminal;
+            const watchedKind = target.agentKind;
             const watchedPaneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
             this.procWatchInFlight = true;
             cxNext.spawn(async (cxAsync) => {
               try {
-                const pInfo = await this.inspectTerminalProcess(watchedTerminal);
+                const pInfo = await this.inspectTerminalProcess(watchedTerminal, watchedKind);
                 if (window()?.visible === false) return;
                 const nowTarget = this.resolveTarget();
                 const currentResolvedPaneId = `${nowTarget.machine ?? "local"}|${nowTarget.terminal ?? ""}|${nowTarget.agentKind}|${normPathKey(nowTarget.cwd)}`;
@@ -2179,7 +2277,7 @@ export default class FolioReader extends View {
     return `${target.machine ?? "local"}|${target.terminal ?? ""}|ag:${procInfo.agentPid}|fg:${procInfo.fgPid}:${procInfo.fgName}|root:${procInfo.rootPid}|c:${procInfo.termCreatedMs}|h:${procInfo.argvHint}|d:${effCwd}`;
   }
 
-  async inspectTerminalProcess(terminalAddr) {
+  async inspectTerminalProcess(terminalAddr, expectedAgentKind = "") {
     if (!terminalAddr) {
       return { agentPid: 0, fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
     }
@@ -2187,7 +2285,7 @@ export default class FolioReader extends View {
       const r = await hc(["get", "--json", terminalAddr]);
       if (r?.code === 0 && r.stdout) {
         const info = JSON.parse(r.stdout);
-        const agentPid = resolveConfirmedAgentPid(info);
+        const agentPid = resolveConfirmedAgentPid(info, expectedAgentKind);
         const fgPid = Number(info?.foreground?.pid || 0);
         const rootPid = Number(info?.pid || 0);
         const fgName = String(info?.foreground?.name || "");
@@ -2310,9 +2408,13 @@ export default class FolioReader extends View {
     }
 
     // Synchronously drop previous pane's turns so stale content is never visible or copyable while refreshing
-    this.lastTargetKey = nextKey;
-    this.pendingReactiveKey = nextKey;
     this.clearStaleStateOnPaneSwitch(paneIdentity);
+    if (this.mode === "terminal") {
+      this.activeProcSig = "";
+    }
+    const effectiveNextKey = `${paneIdentity}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
+    this.lastTargetKey = effectiveNextKey;
+    this.pendingReactiveKey = effectiveNextKey;
 
     if (this.isMachineUnavailable(target.machine)) {
       this.loading = false;
@@ -2359,7 +2461,7 @@ export default class FolioReader extends View {
           this.sourceLabel = `${target.machine ?? L2.localWin} · ${target.terminal} ${L2.termClean}`;
           this.error = clamped.text ? null : L2.empty;
         } else {
-          const procInfo = await this.inspectTerminalProcess(target.terminal);
+          const procInfo = await this.inspectTerminalProcess(target.terminal, target.agentKind);
           if (this.closed || myReq !== this.reqSeq) return;
           const procSig = this.buildProcSig(target, procInfo);
           if (this.activeProcSig && this.activeProcSig !== procSig) {
@@ -2818,7 +2920,7 @@ export default class FolioReader extends View {
           cx.timer.after(immediate ? 20 : 280, (cx2) => {
             if (
               !this.closed &&
-              (this.mode === "auto" || this.mode === "codes") &&
+              this.mode !== "clipboard" &&
               this.pendingReactiveKey === liveKey &&
               liveKey !== this.lastTargetKey
             ) {

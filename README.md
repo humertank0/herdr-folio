@@ -98,7 +98,7 @@ Pick whichever binding feels most natural on your keyboard (note: `keys.json` is
 
 ## Data Privacy
 
-Folio runs 100% locally inside Herdr (or over your own Herdr SSH / WSL connection) in read-only mode. No conversation data, code snippets, or telemetry are ever uploaded or sent over the network.
+Folio reads session transcripts locally (or over your own Herdr SSH / WSL connection for remote spaces) in read-only mode. It makes no external requests and never uploads conversation data, code snippets, or telemetry to any third party.
 
 ## Uninstall
 
