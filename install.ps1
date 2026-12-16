@@ -68,13 +68,57 @@ foreach ($k in $defaults.Keys) {
 }
 
 $json = ($keys | ConvertTo-Json -Depth 10) + "`n"
+$utf8Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($json)
 $keysTmp = "$keysPath.tmp.$PID"
+if (Test-Path -LiteralPath $keysTmp) {
+    Remove-Item -LiteralPath $keysTmp -Force
+}
 try {
-    [System.IO.File]::WriteAllText($keysTmp, $json, [System.Text.UTF8Encoding]::new($false))
+    # 1. Create an empty 0-byte temp file with exclusive access first
+    $initStream = [System.IO.File]::Open(
+        $keysTmp,
+        [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::None
+    )
+    $initStream.Close()
+
+    # 2. Apply restrictive ACL onto the 0-byte file BEFORE writing any configuration content (fail closed)
     if ($keysExisted) {
-        # Fail closed: if applying the original NTFS ACL throws, jump to finally and leave keys.json untouched
         Set-Acl -LiteralPath $keysTmp -AclObject $existingAcl
+    } else {
+        $ownerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $systemSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+        $adminsSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+        $newAcl = [System.Security.AccessControl.FileSecurity]::new()
+        $newAcl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in @($ownerSid, $systemSid, $adminsSid)) {
+            if ($null -ne $sid) {
+                $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                    $sid,
+                    [System.Security.AccessControl.FileSystemRights]::FullControl,
+                    [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $newAcl.AddAccessRule($rule)
+            }
+        }
+        Set-Acl -LiteralPath $keysTmp -AclObject $newAcl
     }
+
+    # 3. Write configuration bytes only after the file's ACL is locked down, flush to disk, and replace atomically
+    $writeStream = [System.IO.File]::Open(
+        $keysTmp,
+        [System.IO.FileMode]::Truncate,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::None
+    )
+    try {
+        $writeStream.Write($utf8Bytes, 0, $utf8Bytes.Length)
+        $writeStream.Flush($true)
+    } finally {
+        $writeStream.Close()
+    }
+
     [System.IO.File]::Move($keysTmp, $keysPath, $true)
 } finally {
     if (Test-Path -LiteralPath $keysTmp) {

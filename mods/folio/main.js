@@ -233,27 +233,74 @@ export function clampRawInput(raw) {
 }
 
 // Strict session-ID & workspace-bound Python extractor:
-// Args after `--`: <kind> <cwd> <fg_pid> <argv_hint> <pinned_id>
+// Args after `--`: <kind> <cwd> <fg_pid> <argv_hint> <pinned_uid> <pinned_proc_inst>
 export const PY_EXTRACTOR = `
-import sys, os, re, glob, json, stat, sqlite3, datetime
+import sys, os, re, glob, json, stat, hashlib, sqlite3, datetime, subprocess
 from urllib.parse import unquote, urlparse
 
 argv = sys.argv[2:] if (len(sys.argv) > 1 and sys.argv[1] == "--") else sys.argv[1:]
-kind      = (argv[0] if len(argv) > 0 else "").strip()
-cwd       = (argv[1] if len(argv) > 1 else "").strip()
-fg_pid    = int(argv[2]) if (len(argv) > 2 and argv[2].isdigit()) else 0
-argv_hint = (argv[3] if len(argv) > 3 else "").strip()
-pinned_id = (argv[4] if len(argv) > 4 else "").strip()
+kind             = (argv[0] if len(argv) > 0 else "").strip()
+cwd              = (argv[1] if len(argv) > 1 else "").strip()
+fg_pid           = int(argv[2]) if (len(argv) > 2 and argv[2].isdigit()) else 0
+argv_hint        = (argv[3] if len(argv) > 3 else "").strip()
+pinned_uid       = (argv[4] if len(argv) > 4 else "").strip()
+pinned_proc_inst = (argv[5] if len(argv) > 5 else "").strip()
 
 ALLOWED = {"agy", "claude", "codex", "pi", "omp"}
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 SAFE_ID_RE = re.compile(r"^(?!\\.\\.?$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,128}$")
+UID_RE = re.compile(r"^[0-9a-f]{24}$")
 
 if kind not in ALLOWED or not cwd:
-    print(json.dumps({"ok": False, "reason": "invalid", "turns": [], "candidates": []}))
+    print(json.dumps({"ok": False, "reason": "invalid", "turns": [], "candidates": [], "procInst": ""}))
     sys.exit(0)
 
 is_win = (os.name == "nt")
+
+def get_proc_inst(pid):
+    if pid <= 0:
+        return ""
+    if is_win:
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return ""
+            try:
+                ct, et, kt, ut = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+                if ctypes.windll.kernel32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                    ft = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+                    if ft > 0:
+                        return f"win:{pid}:{ft}"
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            return ""
+        return ""
+    stat_file = f"/proc/{pid}/stat"
+    if os.path.isfile(stat_file):
+        try:
+            boot_id = ""
+            if os.path.isfile("/proc/sys/kernel/random/boot_id"):
+                with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8", errors="ignore") as bfp:
+                    boot_id = bfp.read().strip()
+            with open(stat_file, "r", encoding="utf-8", errors="ignore") as sfp:
+                sraw = sfp.read()
+            rp = sraw.rfind(")")
+            if rp > 0:
+                fields = sraw[rp + 2:].split()
+                if len(fields) > 19 and fields[19].isdigit():
+                    return f"linux:{boot_id}:{pid}:{fields[19]}"
+        except Exception:
+            return ""
+    try:
+        out = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], text=True, timeout=2).strip()
+        if out:
+            return f"posix:{pid}:" + re.sub(r"\\s+", "_", out)
+    except Exception:
+        pass
+    return ""
 
 def norm_path(p):
     if not p or not isinstance(p, str):
@@ -271,49 +318,75 @@ def norm_path(p):
 
 target_cwd = norm_path(cwd)
 if not target_cwd:
-    print(json.dumps({"ok": False, "reason": "invalid", "turns": [], "candidates": []}))
+    print(json.dumps({"ok": False, "reason": "invalid", "turns": [], "candidates": [], "procInst": ""}))
     sys.exit(0)
 
-def safe_under_root(candidate, root, reject_symlink=False):
+def is_reparse_or_link(p):
     try:
-        if not os.path.exists(root) or not os.path.lexists(candidate):
-            return None
-        if reject_symlink and os.path.islink(candidate):
+        if os.path.islink(p):
+            return True
+        isj = getattr(os.path, "isjunction", None)
+        if callable(isj) and isj(p):
+            return True
+        lst = os.lstat(p)
+        if stat.S_ISLNK(lst.st_mode):
+            return True
+        attrs = int(getattr(lst, "st_file_attributes", 0) or 0)
+        if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT (catches NTFS junctions, symlinks, mount points)
+            return True
+        return False
+    except Exception:
+        return True
+
+# Walks every intermediate component under realpath(root), rejects any symlink or NTFS junction/reparse point,
+# and proves normcase(realpath(target)) == normcase(join(realpath(root), *rel_parts)).
+def safe_subpath(root, rel_path, want_dir=False):
+    try:
+        if not os.path.isdir(root):
             return None
         real_root = os.path.realpath(root)
-        real_cand = os.path.realpath(candidate)
-        if not os.path.isfile(real_cand):
+        raw_rel = rel_path.replace("\\\\", "/").strip("/")
+        if not raw_rel:
             return None
-        nr = os.path.normcase(real_root)
-        nc = os.path.normcase(real_cand)
-        if nc == nr or os.path.commonpath([nr, nc]) != nr:
+        parts = [seg for seg in raw_rel.split("/") if seg]
+        if not parts or any(seg in (".", "..") or ":" in seg for seg in parts):
             return None
-        return real_cand
+        cur = real_root
+        for seg in parts:
+            cur = os.path.join(cur, seg)
+            if not os.path.lexists(cur) or is_reparse_or_link(cur):
+                return None
+        real_cand = os.path.realpath(cur)
+        expected = os.path.join(real_root, *parts)
+        if os.path.normcase(real_cand) != os.path.normcase(expected):
+            return None
+        if want_dir:
+            return real_cand if os.path.isdir(real_cand) else None
+        return real_cand if os.path.isfile(real_cand) else None
     except Exception:
         return None
 
-def safe_dir_under_root(candidate, root, reject_symlink=False):
+def safe_under_root(candidate, root):
     try:
-        if not os.path.exists(root) or not os.path.lexists(candidate):
-            return None
-        if reject_symlink and os.path.islink(candidate):
+        if not os.path.isdir(root):
             return None
         real_root = os.path.realpath(root)
-        real_cand = os.path.realpath(candidate)
-        if not os.path.isdir(real_cand):
-            return None
+        abs_cand = os.path.abspath(candidate)
         nr = os.path.normcase(real_root)
-        nc = os.path.normcase(real_cand)
+        nc = os.path.normcase(abs_cand)
         if nc == nr or os.path.commonpath([nr, nc]) != nr:
             return None
-        return real_cand
+        rel = os.path.relpath(abs_cand, real_root)
+        return safe_subpath(real_root, rel, want_dir=False)
     except Exception:
         return None
 
 def read_bounded_json(path, max_bytes=16384):
     try:
+        if is_reparse_or_link(path):
+            return None
         lst = os.lstat(path)
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        if not stat.S_ISREG(lst.st_mode):
             return None
         if lst.st_size <= 0 or lst.st_size > max_bytes:
             return None
@@ -355,9 +428,14 @@ def tail_lines(path, max_bytes=1500000, max_line=524288):
     except Exception:
         return []
 
-def cap(s, limit=80000):
-    s = s.strip()
-    return s[:limit] if len(s) > limit else s
+def make_turn(time_str, raw_text, limit=80000):
+    s = raw_text.strip()
+    if len(s) > limit:
+        return {"time": time_str, "text": s[:limit], "rawTruncated": True}
+    return {"time": time_str, "text": s, "rawTruncated": False}
+
+def make_uid(key_path):
+    return hashlib.sha256(os.path.normcase(key_path).encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 def fmt_mtime(ms):
     try:
@@ -379,7 +457,7 @@ def parse_agy_turns(path):
         if o.get("type") == "PLANNER_RESPONSE":
             c = o.get("content")
             if isinstance(c, str) and c.strip():
-                turns.append({"time": str(o.get("created_at") or ""), "text": cap(c)})
+                turns.append(make_turn(str(o.get("created_at") or ""), c))
     return turns[-10:]
 
 def parse_codex_turns(path):
@@ -401,7 +479,7 @@ def parse_codex_turns(path):
                     parts.append(str(item["text"]))
             txt = "\\n".join(parts).strip()
             if txt:
-                turns.append({"time": str(o.get("timestamp") or ""), "text": cap(txt)})
+                turns.append(make_turn(str(o.get("timestamp") or ""), txt))
     return turns[-10:]
 
 def parse_claude_turns(path):
@@ -427,7 +505,7 @@ def parse_claude_turns(path):
                         parts.append(str(item["text"]))
             txt = "\\n".join(parts).strip()
             if txt:
-                turns.append({"time": str(o.get("timestamp") or ""), "text": cap(txt)})
+                turns.append(make_turn(str(o.get("timestamp") or ""), txt))
     return turns[-10:]
 
 def parse_pi_turns(path):
@@ -453,16 +531,18 @@ def parse_pi_turns(path):
                         parts.append(str(item["text"]))
             txt = "\\n".join(parts).strip()
             if txt:
-                turns.append({"time": str(o.get("timestamp") or ""), "text": cap(txt)})
+                turns.append(make_turn(str(o.get("timestamp") or ""), txt))
     return turns[-10:]
 
 home = os.path.expanduser("~")
+live_proc_inst = get_proc_inst(fg_pid)
 candidates = []
 
 if kind == "agy":
     db_path = os.path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db")
     brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
     if os.path.isfile(db_path) and os.path.isdir(brain_root):
+        real_brain = os.path.realpath(brain_root)
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             rows = con.execute(
@@ -477,35 +557,40 @@ if kind == "agy":
                 except Exception:
                     uris = []
                 norm_uris = [norm_path(u) for u in uris if u]
-                # Strict exact workspace match ONLY (no parent-dir or title-substring fallback)
                 if target_cwd not in norm_uris:
                     continue
-                # Isolate strictly to brain/<cid>/ subdirectory (blocks symlinks to another conversation inside brain/)
-                cdir = safe_dir_under_root(os.path.join(brain_root, cid), brain_root, reject_symlink=True)
+                # Walk every component under real_brain (blocks NTFS junctions, symlinks, and intra-brain cross-session links)
+                cdir = safe_subpath(real_brain, cid, want_dir=True)
                 if not cdir:
                     continue
-                logs_dir = safe_dir_under_root(os.path.join(cdir, ".system_generated", "logs"), cdir, reject_symlink=True)
-                p1 = os.path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl")
-                p2 = os.path.join(cdir, ".system_generated", "logs", "transcript.jsonl")
-                if os.path.lexists(p1) and (not logs_dir or not safe_under_root(p1, logs_dir, reject_symlink=True)):
+                raw_p1 = os.path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl")
+                raw_p2 = os.path.join(cdir, ".system_generated", "logs", "transcript.jsonl")
+                f1 = safe_subpath(real_brain, f"{cid}/.system_generated/logs/transcript_full.jsonl", want_dir=False)
+                f2 = safe_subpath(real_brain, f"{cid}/.system_generated/logs/transcript.jsonl", want_dir=False)
+                if os.path.lexists(raw_p1) and not f1:
                     continue
-                if os.path.lexists(p2) and (not logs_dir or not safe_under_root(p2, logs_dir, reject_symlink=True)):
+                if os.path.lexists(raw_p2) and not f2:
                     continue
-                real_f = (safe_under_root(p1, logs_dir, reject_symlink=True) if logs_dir else None) or (
-                    safe_under_root(p2, logs_dir, reject_symlink=True) if logs_dir else None
-                )
+                # Also reject if intermediate .system_generated or logs is a reparse point / junction
+                sg_raw = os.path.join(cdir, ".system_generated")
+                if os.path.lexists(sg_raw) and not safe_subpath(real_brain, f"{cid}/.system_generated", want_dir=True):
+                    continue
+                lg_raw = os.path.join(sg_raw, "logs")
+                if os.path.lexists(lg_raw) and not safe_subpath(real_brain, f"{cid}/.system_generated/logs", want_dir=True):
+                    continue
+                real_f = f1 or f2
                 if not real_f and not bool(active_flag):
                     continue
                 mtime_ms = int(os.path.getmtime(real_f or cdir) * 1000)
                 lbl = (rtitle or "").strip() or f"Conversation {cid[:8]}"
-                candidates.append({"id": cid, "stem": cid, "file": real_f, "mtimeMs": mtime_ms, "label": lbl[:80]})
+                candidates.append({"uid": make_uid(real_f or cdir), "id": cid, "stem": cid, "file": real_f, "mtimeMs": mtime_ms, "label": lbl[:80]})
         except Exception:
             candidates = []
 elif kind == "codex":
     codex_root = os.path.join(home, ".codex", "sessions")
     files = sorted(glob.glob(os.path.join(codex_root, "*/*/*/*.jsonl")), key=os.path.getmtime, reverse=True)
     for f in files[:40]:
-        real_f = safe_under_root(f, codex_root, reject_symlink=True)
+        real_f = safe_under_root(f, codex_root)
         if not real_f:
             continue
         stem = os.path.splitext(os.path.basename(real_f))[0]
@@ -523,12 +608,12 @@ elif kind == "codex":
                 break
         if matched and SAFE_ID_RE.match(sid):
             mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            candidates.append({"id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Codex {fmt_mtime(mtime_ms)}"})
+            candidates.append({"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Codex {fmt_mtime(mtime_ms)}"})
 elif kind == "claude":
     claude_root = os.path.join(home, ".claude", "projects")
     files = sorted(glob.glob(os.path.join(claude_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
     for f in files[:40]:
-        real_f = safe_under_root(f, claude_root, reject_symlink=True)
+        real_f = safe_under_root(f, claude_root)
         if not real_f:
             continue
         stem = os.path.splitext(os.path.basename(real_f))[0]
@@ -549,7 +634,6 @@ elif kind == "claude":
                 if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
                     sid = o["sessionId"].strip()
                 break
-        # Only inspect tail if head contained NO cwd record at all; never override a head mismatch
         if not seen_cwd:
             for line in tail_lines(real_f, 131072):
                 if '"cwd"' not in line:
@@ -567,13 +651,13 @@ elif kind == "claude":
                     break
         if matched and SAFE_ID_RE.match(sid):
             mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            candidates.append({"id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Claude {fmt_mtime(mtime_ms)}"})
+            candidates.append({"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Claude {fmt_mtime(mtime_ms)}"})
 elif kind in ("pi", "omp"):
     sub_dir = ".pi" if kind == "pi" else ".omp"
     pi_root = os.path.join(home, sub_dir, "agent", "sessions")
     files = sorted(glob.glob(os.path.join(pi_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
     for f in files[:40]:
-        real_f = safe_under_root(f, pi_root, reject_symlink=True)
+        real_f = safe_under_root(f, pi_root)
         if not real_f:
             continue
         stem = os.path.splitext(os.path.basename(real_f))[0]
@@ -591,31 +675,44 @@ elif kind in ("pi", "omp"):
                 break
         if matched and SAFE_ID_RE.match(sid):
             mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            candidates.append({"id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"{kind.upper()} {fmt_mtime(mtime_ms)}"})
+            candidates.append({"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"{kind.upper()} {fmt_mtime(mtime_ms)}"})
 
 candidates.sort(key=lambda c: c["mtimeMs"], reverse=True)
-summary = [{"id": c["id"], "label": c["label"], "updated": fmt_mtime(c["mtimeMs"])} for c in candidates[:12]]
+summary = [{"uid": c["uid"], "id": c["id"], "label": c["label"], "updated": fmt_mtime(c["mtimeMs"])} for c in candidates[:12]]
 
-def find_cand(tok):
+# Exact-ID priority + multi-match rejection (never picks newest on collision; no suffix matching)
+def find_unique_cand(tok, allow_stem=True):
     if not tok or not SAFE_ID_RE.match(tok):
-        return None
-    for c in candidates:
-        if c["id"] == tok or c["stem"] == tok or c["stem"].endswith("_" + tok) or c["stem"].endswith("-" + tok):
-            return c
-    return None
+        return (None, False)
+    exact = [c for c in candidates if c["id"] == tok]
+    if len(exact) == 1:
+        return (exact[0], False)
+    if len(exact) > 1:
+        return (None, True)
+    if allow_stem:
+        by_stem = [c for c in candidates if c["stem"] == tok]
+        if len(by_stem) == 1:
+            return (by_stem[0], False)
+        if len(by_stem) > 1:
+            return (None, True)
+    return (None, False)
 
 def resolve_by_pid(pid):
     if pid <= 0:
         return None
+    hits = {}
+    conflict = False
     if kind == "claude":
         sess_root = os.path.join(home, ".claude", "sessions")
-        pfile = safe_under_root(os.path.join(sess_root, f"{pid}.json"), sess_root, reject_symlink=True)
+        pfile = safe_subpath(sess_root, f"{pid}.json", want_dir=False) if os.path.isdir(sess_root) else None
         if pfile and os.path.basename(pfile) == f"{pid}.json":
             o = read_bounded_json(pfile, 16384)
             if isinstance(o, dict) and int(o.get("pid") or 0) == pid:
-                hit = find_cand(str(o.get("sessionId") or "").strip())
-                if hit:
-                    return hit
+                hit, collided = find_unique_cand(str(o.get("sessionId") or "").strip(), allow_stem=False)
+                if collided:
+                    conflict = True
+                elif hit:
+                    hits[hit["uid"]] = hit
     if os.path.isdir(f"/proc/{pid}"):
         pids = [pid]
         try:
@@ -643,33 +740,50 @@ def resolve_by_pid(pid):
                 except Exception:
                     continue
                 if t_real in file_map:
-                    return file_map[t_real]
+                    c = file_map[t_real]
+                    hits[c["uid"]] = c
+                    continue
                 base = os.path.basename(t_real)
                 if kind == "agy" and base.endswith(".lock") and os.path.dirname(t_real) == pres_root:
-                    hit = find_cand(base[:-5])
-                    if hit:
-                        return hit
+                    hit, collided = find_unique_cand(base[:-5], allow_stem=False)
+                    if collided:
+                        conflict = True
+                    elif hit:
+                        hits[hit["uid"]] = hit
                 if kind == "codex" and base.endswith(".lock") and os.path.dirname(t_real) == codex_locks:
-                    hit = find_cand(base[:-5])
-                    if hit:
-                        return hit
-    return None
+                    hit, collided = find_unique_cand(base[:-5], allow_stem=False)
+                    if collided:
+                        conflict = True
+                    elif hit:
+                        hits[hit["uid"]] = hit
+    if conflict or len(hits) != 1:
+        return None
+    return next(iter(hits.values()))
 
 chosen = None
 bound_by = ""
+pin_invalidated = False
 
-if pinned_id:
-    chosen = find_cand(pinned_id)
-    if chosen:
-        bound_by = "user"
-    else:
+if pinned_uid:
+    inst_ok = (fg_pid > 0 and bool(live_proc_inst) and pinned_proc_inst == live_proc_inst) or (
+        fg_pid == 0 and pinned_proc_inst == "__EPHEMERAL__"
+    )
+    if not inst_ok:
+        pin_invalidated = True
+    elif UID_RE.match(pinned_uid):
+        uid_matches = [c for c in candidates if c["uid"] == pinned_uid]
+        if len(uid_matches) == 1:
+            chosen = uid_matches[0]
+            bound_by = "user"
+    if not chosen and not pin_invalidated:
         reason = "ambiguous" if candidates else "none"
-        print(json.dumps({"ok": False, "reason": reason, "turns": [], "candidates": summary}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "reason": reason, "turns": [], "candidates": summary, "procInst": live_proc_inst, "pinInvalidated": True}, ensure_ascii=False))
         sys.exit(0)
 
 if not chosen and argv_hint:
-    chosen = find_cand(argv_hint)
-    if chosen:
+    hit, _ = find_unique_cand(argv_hint, allow_stem=True)
+    if hit:
+        chosen = hit
         bound_by = "argv"
 
 if not chosen and fg_pid > 0:
@@ -679,7 +793,14 @@ if not chosen and fg_pid > 0:
 
 if not chosen:
     reason = "ambiguous" if candidates else "none"
-    print(json.dumps({"ok": False, "reason": reason, "turns": [], "candidates": summary if candidates else []}, ensure_ascii=False))
+    print(json.dumps({
+        "ok": False,
+        "reason": reason,
+        "turns": [],
+        "candidates": summary if candidates else [],
+        "procInst": live_proc_inst,
+        "pinInvalidated": pin_invalidated,
+    }, ensure_ascii=False))
     sys.exit(0)
 
 if kind == "agy":
@@ -695,33 +816,82 @@ print(json.dumps({
     "ok": True,
     "agent": kind,
     "sessionId": chosen["id"],
+    "sessionUid": chosen["uid"],
     "sessionLabel": chosen["label"],
     "boundBy": bound_by,
+    "procInst": live_proc_inst,
+    "pinInvalidated": pin_invalidated,
     "turns": turns,
     "candidates": summary,
 }, ensure_ascii=False))
 `;
 
 // Strict session-ID & workspace-bound Node.js extractor:
-// Args after `--`: <kind> <cwd> <fg_pid> <argv_hint> <pinned_id>
+// Args after `--`: <kind> <cwd> <fg_pid> <argv_hint> <pinned_uid> <pinned_proc_inst>
 export const NODE_EXTRACTOR = `
-const fs = require("fs"), path = require("path"), os = require("os");
-const kind      = String(process.argv[1] || "").trim();
-const cwd       = String(process.argv[2] || "").trim();
-const fgPid     = /^\\d+$/.test(String(process.argv[3] || "")) ? Number(process.argv[3]) : 0;
-const argvHint  = String(process.argv[4] || "").trim();
-const pinnedId  = String(process.argv[5] || "").trim();
+const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto");
+const { execFileSync } = require("child_process");
+const kind           = String(process.argv[1] || "").trim();
+const cwd            = String(process.argv[2] || "").trim();
+const fgPid          = /^\\d+$/.test(String(process.argv[3] || "")) ? Number(process.argv[3]) : 0;
+const argvHint       = String(process.argv[4] || "").trim();
+const pinnedUid      = String(process.argv[5] || "").trim();
+const pinnedProcInst = String(process.argv[6] || "").trim();
 
 const ALLOWED = new Set(["agy", "claude", "codex", "pi", "omp"]);
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const SAFE_ID_RE = /^(?!\\.\\.?$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,128}$/;
+const UID_RE = /^[0-9a-f]{24}$/;
 
 if (!ALLOWED.has(kind) || !cwd) {
-  process.stdout.write(JSON.stringify({ ok: false, reason: "invalid", turns: [], candidates: [] }));
+  process.stdout.write(JSON.stringify({ ok: false, reason: "invalid", turns: [], candidates: [], procInst: "" }));
   process.exit(0);
 }
 
 const isWin = process.platform === "win32";
+
+function getProcInst(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return "";
+  if (isWin) {
+    const pyCode = "import ctypes,ctypes.wintypes as w,sys;h=ctypes.windll.kernel32.OpenProcess(0x1000,0,int(sys.argv[-1]));c,e,k,u=w.FILETIME(),w.FILETIME(),w.FILETIME(),w.FILETIME();ok=ctypes.windll.kernel32.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u)) if h else 0;ctypes.windll.kernel32.CloseHandle(h) if h else 0;print((c.dwHighDateTime<<32)|c.dwLowDateTime if ok else 0)";
+    for (const pyCmd of ["python", "python3"]) {
+      try {
+        const out = execFileSync(pyCmd, ["-c", pyCode, "--", String(pid)], { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim();
+        if (/^[1-9]\\d*$/.test(out)) return "win:" + pid + ":" + out;
+      } catch {}
+    }
+    for (const psCmd of ["pwsh", "powershell.exe"]) {
+      try {
+        const out = execFileSync(psCmd, ["-NoProfile", "-Command", "(Get-Process -Id " + pid + " -ErrorAction Stop).StartTime.ToFileTimeUtc()"], { encoding: "utf8", timeout: 2500, stdio: ["ignore", "pipe", "ignore"] }).trim();
+        if (/^[1-9]\\d*$/.test(out)) return "win:" + pid + ":" + out;
+      } catch {}
+    }
+    return "";
+  }
+  const statFile = "/proc/" + pid + "/stat";
+  if (fs.existsSync(statFile)) {
+    try {
+      let bootId = "";
+      if (fs.existsSync("/proc/sys/kernel/random/boot_id")) {
+        bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      }
+      const sraw = fs.readFileSync(statFile, "utf8");
+      const rp = sraw.lastIndexOf(")");
+      if (rp > 0) {
+        const fields = sraw.slice(rp + 2).trim().split(/\\s+/);
+        if (fields.length > 19 && /^\\d+$/.test(fields[19])) {
+          return "linux:" + bootId + ":" + pid + ":" + fields[19];
+        }
+      }
+    } catch { return ""; }
+  }
+  try {
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (out) return "posix:" + pid + ":" + out.replace(/\\s+/g, "_");
+  } catch {}
+  return "";
+}
+
 function normPath(p) {
   if (!p || typeof p !== "string") return "";
   let s = p.trim();
@@ -739,24 +909,46 @@ function normPath(p) {
 
 const targetCwd = normPath(cwd);
 if (!targetCwd) {
-  process.stdout.write(JSON.stringify({ ok: false, reason: "invalid", turns: [], candidates: [] }));
+  process.stdout.write(JSON.stringify({ ok: false, reason: "invalid", turns: [], candidates: [], procInst: "" }));
   process.exit(0);
 }
 
-function safeUnderRoot(candidate, root, wantDir = false, rejectSymlink = false) {
+const cmpPath = (s) => (isWin ? s.toLowerCase() : s);
+
+function safeSubpath(root, relSubpath, wantDir = false) {
   try {
-    if (!fs.existsSync(root)) return null;
-    const lst = fs.lstatSync(candidate);
-    if (rejectSymlink && lst.isSymbolicLink()) return null;
+    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) return null;
     const realRoot = fs.realpathSync(root);
-    const realCand = fs.realpathSync(candidate);
+    const cleanRel = String(relSubpath || "").replace(/\\\\/g, "/").replace(/^\\/+|\\/+$/g, "");
+    if (!cleanRel) return null;
+    const parts = cleanRel.split("/").filter(Boolean);
+    if (!parts.length || parts.some(seg => seg === "." || seg === ".." || seg.includes(":"))) return null;
+    let cur = realRoot;
+    for (const seg of parts) {
+      cur = path.join(cur, seg);
+      const lst = fs.lstatSync(cur);
+      if (lst.isSymbolicLink()) return null;
+    }
+    const realCand = fs.realpathSync(cur);
+    const expected = path.join(realRoot, ...parts);
+    if (cmpPath(realCand) !== cmpPath(expected)) return null;
     const st = fs.statSync(realCand);
     if (wantDir ? !st.isDirectory() : !st.isFile()) return null;
-    const cmpRoot = isWin ? realRoot.toLowerCase() : realRoot;
-    const cmpCand = isWin ? realCand.toLowerCase() : realCand;
-    const rel = path.relative(cmpRoot, cmpCand);
-    if (!rel || rel === "." || /^\\.\\.(?:[\\\\/]|$)/.test(rel) || path.isAbsolute(rel)) return null;
     return realCand;
+  } catch {
+    return null;
+  }
+}
+
+function safeUnderRoot(candidate, root) {
+  try {
+    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) return null;
+    const realRoot = fs.realpathSync(root);
+    const absCand = path.resolve(candidate);
+    const rel = path.relative(cmpPath(realRoot), cmpPath(absCand));
+    if (!rel || rel === "." || /^\\.\\.(?:[\\\\/]|$)/.test(rel) || path.isAbsolute(rel)) return null;
+    const realRel = path.relative(realRoot, absCand);
+    return safeSubpath(realRoot, realRel, false);
   } catch {
     return null;
   }
@@ -834,7 +1026,16 @@ function readTailLines(file, maxBytes = 1500000, maxLine = 524288) {
   finally { if (fd !== null) { try { fs.closeSync(fd); } catch {} } }
 }
 
-const cap = (s, lim = 80000) => { const t = String(s || "").trim(); return t.length > lim ? t.slice(0, lim) : t; };
+function makeTurn(timeStr, rawTxt, lim = 80000) {
+  const t = String(rawTxt || "").trim();
+  if (t.length > lim) return { time: timeStr, text: t.slice(0, lim), rawTruncated: true };
+  return { time: timeStr, text: t, rawTruncated: false };
+}
+
+function makeUid(keyPath) {
+  return crypto.createHash("sha256").update(cmpPath(String(keyPath))).digest("hex").slice(0, 24);
+}
+
 const pad2 = (n) => String(n).padStart(2, "0");
 function fmtMtime(ms) {
   const d = new Date(ms);
@@ -850,7 +1051,7 @@ function parseAgy(file) {
     try {
       const o = JSON.parse(line);
       if (o.type === "PLANNER_RESPONSE" && typeof o.content === "string" && o.content.trim()) {
-        turns.push({ time: String(o.created_at || ""), text: cap(o.content) });
+        turns.push(makeTurn(String(o.created_at || ""), o.content));
       }
     } catch {}
   }
@@ -867,7 +1068,7 @@ function parseCodex(file) {
       const p = o.payload || {};
       if (o.type === "response_item" && p.role === "assistant" && Array.isArray(p.content)) {
         const txt = p.content.filter(x => x && (x.type === "output_text" || x.type === "text") && x.text).map(x => String(x.text)).join("\\n").trim();
-        if (txt) turns.push({ time: String(o.timestamp || ""), text: cap(txt) });
+        if (txt) turns.push(makeTurn(String(o.timestamp || ""), txt));
       }
     } catch {}
   }
@@ -885,7 +1086,7 @@ function parseClaude(file) {
       if (o.type === "assistant") {
         const c = m.content;
         const txt = typeof c === "string" ? c.trim() : Array.isArray(c) ? c.filter(x => x && x.type === "text" && x.text).map(x => String(x.text)).join("\\n").trim() : "";
-        if (txt) turns.push({ time: String(o.timestamp || ""), text: cap(txt) });
+        if (txt) turns.push(makeTurn(String(o.timestamp || ""), txt));
       }
     } catch {}
   }
@@ -903,13 +1104,14 @@ function parsePi(file) {
       if (o.type === "message" && m.role === "assistant") {
         const c = m.content;
         const txt = typeof c === "string" ? c.trim() : Array.isArray(c) ? c.filter(x => x && x.type === "text" && x.text).map(x => String(x.text)).join("\\n").trim() : "";
-        if (txt) turns.push({ time: String(o.timestamp || ""), text: cap(txt) });
+        if (txt) turns.push(makeTurn(String(o.timestamp || ""), txt));
       }
     } catch {}
   }
   return turns.slice(-10);
 }
 
+const liveProcInst = getProcInst(fgPid);
 const candidates = [];
 
 if (kind === "agy") {
@@ -923,6 +1125,7 @@ if (kind === "agy") {
       process.exit(2);
     }
     try {
+      const realBrain = fs.realpathSync(brainDir);
       const db = new DatabaseSync(dbPath, { readOnly: true });
       const rows = db.prepare(
         "SELECT conversation_id, title, workspace_uris, step_count, not_fully_idle FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 60"
@@ -934,25 +1137,28 @@ if (kind === "agy") {
         let uris = [];
         try { uris = JSON.parse(r.workspace_uris || "[]"); } catch {}
         const normUris = uris.map(normPath).filter(Boolean);
-        // Strict exact workspace match ONLY (no parent-dir or title-substring fallback)
         if (!normUris.includes(targetCwd)) continue;
-        // Isolate strictly to brain/<cid>/ subdirectory (blocks symlinks to another conversation inside brain/)
-        const cdir = safeUnderRoot(path.join(brainDir, cid), brainDir, true, true);
+        const cdir = safeSubpath(realBrain, cid, true);
         if (!cdir) continue;
-        const logsDir = safeUnderRoot(path.join(cdir, ".system_generated", "logs"), cdir, true, true);
-        const p1 = path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl");
-        const p2 = path.join(cdir, ".system_generated", "logs", "transcript.jsonl");
-        let p1Exists = false, p2Exists = false;
-        try { fs.lstatSync(p1); p1Exists = true; } catch {}
-        try { fs.lstatSync(p2); p2Exists = true; } catch {}
-        const f1 = (p1Exists && logsDir) ? safeUnderRoot(p1, logsDir, false, true) : null;
-        const f2 = (p2Exists && logsDir) ? safeUnderRoot(p2, logsDir, false, true) : null;
+        const rawP1 = path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl");
+        const rawP2 = path.join(cdir, ".system_generated", "logs", "transcript.jsonl");
+        let p1Exists = false, p2Exists = false, sgExists = false, lgExists = false;
+        try { fs.lstatSync(rawP1); p1Exists = true; } catch {}
+        try { fs.lstatSync(rawP2); p2Exists = true; } catch {}
+        const sgRaw = path.join(cdir, ".system_generated");
+        const lgRaw = path.join(sgRaw, "logs");
+        try { fs.lstatSync(sgRaw); sgExists = true; } catch {}
+        try { fs.lstatSync(lgRaw); lgExists = true; } catch {}
+        if (sgExists && !safeSubpath(realBrain, cid + "/.system_generated", true)) continue;
+        if (lgExists && !safeSubpath(realBrain, cid + "/.system_generated/logs", true)) continue;
+        const f1 = p1Exists ? safeSubpath(realBrain, cid + "/.system_generated/logs/transcript_full.jsonl", false) : null;
+        const f2 = p2Exists ? safeSubpath(realBrain, cid + "/.system_generated/logs/transcript.jsonl", false) : null;
         if ((p1Exists && !f1) || (p2Exists && !f2)) continue;
         const realF = f1 || f2;
         if (!realF && !Boolean(r.not_fully_idle)) continue;
         const mtimeMs = Math.trunc(fs.statSync(realF || cdir).mtimeMs);
         const lbl = String(r.title || "").trim() || ("Conversation " + cid.slice(0, 8));
-        candidates.push({ id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) });
+        candidates.push({ uid: makeUid(realF || cdir), id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) });
       }
     } catch {}
   }
@@ -960,7 +1166,7 @@ if (kind === "agy") {
   const codexRoot = path.join(home, ".codex", "sessions");
   const files = walk(codexRoot, 4, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
   for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, codexRoot, false, true);
+    const realF = safeUnderRoot(c.full, codexRoot);
     if (!realF) continue;
     const stem = path.basename(realF, ".jsonl");
     let matched = false;
@@ -977,14 +1183,14 @@ if (kind === "agy") {
     }
     if (matched && SAFE_ID_RE.test(sid)) {
       const mtimeMs = Math.trunc(c.mtime);
-      candidates.push({ id: sid, stem, file: realF, mtimeMs, label: "Codex " + fmtMtime(mtimeMs) });
+      candidates.push({ uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Codex " + fmtMtime(mtimeMs) });
     }
   }
 } else if (kind === "claude") {
   const claudeRoot = path.join(home, ".claude", "projects");
   const files = walk(claudeRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
   for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, claudeRoot, false, true);
+    const realF = safeUnderRoot(c.full, claudeRoot);
     if (!realF) continue;
     const stem = path.basename(realF, ".jsonl");
     let matched = false;
@@ -1018,7 +1224,7 @@ if (kind === "agy") {
     }
     if (matched && SAFE_ID_RE.test(sid)) {
       const mtimeMs = Math.trunc(c.mtime);
-      candidates.push({ id: sid, stem, file: realF, mtimeMs, label: "Claude " + fmtMtime(mtimeMs) });
+      candidates.push({ uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Claude " + fmtMtime(mtimeMs) });
     }
   }
 } else if (kind === "pi" || kind === "omp") {
@@ -1026,7 +1232,7 @@ if (kind === "agy") {
   const piRoot = path.join(home, subDir, "agent", "sessions");
   const files = walk(piRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
   for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, piRoot, false, true);
+    const realF = safeUnderRoot(c.full, piRoot);
     if (!realF) continue;
     const stem = path.basename(realF, ".jsonl");
     let matched = false;
@@ -1043,32 +1249,42 @@ if (kind === "agy") {
     }
     if (matched && SAFE_ID_RE.test(sid)) {
       const mtimeMs = Math.trunc(c.mtime);
-      candidates.push({ id: sid, stem, file: realF, mtimeMs, label: kind.toUpperCase() + " " + fmtMtime(mtimeMs) });
+      candidates.push({ uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: kind.toUpperCase() + " " + fmtMtime(mtimeMs) });
     }
   }
 }
 
 candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-const summary = candidates.slice(0, 12).map(c => ({ id: c.id, label: c.label, updated: fmtMtime(c.mtimeMs) }));
+const summary = candidates.slice(0, 12).map(c => ({ uid: c.uid, id: c.id, label: c.label, updated: fmtMtime(c.mtimeMs) }));
 
-function findCand(tok) {
-  if (!tok || !SAFE_ID_RE.test(tok)) return null;
-  return candidates.find(c =>
-    c.id === tok || c.stem === tok || c.stem.endsWith("_" + tok) || c.stem.endsWith("-" + tok)
-  ) || null;
+// Exact-ID priority + multi-match rejection (never picks newest on collision; no suffix matching)
+function findUniqueCand(tok, allowStem = true) {
+  if (!tok || !SAFE_ID_RE.test(tok)) return { hit: null, collided: false };
+  const exact = candidates.filter(c => c.id === tok);
+  if (exact.length === 1) return { hit: exact[0], collided: false };
+  if (exact.length > 1) return { hit: null, collided: true };
+  if (allowStem) {
+    const byStem = candidates.filter(c => c.stem === tok);
+    if (byStem.length === 1) return { hit: byStem[0], collided: false };
+    if (byStem.length > 1) return { hit: null, collided: true };
+  }
+  return { hit: null, collided: false };
 }
 
 function resolveByPid(pid) {
   if (pid <= 0) return null;
+  const hits = new Map();
+  let conflict = false;
   if (kind === "claude") {
     const sessRoot = path.join(home, ".claude", "sessions");
     const expectedName = String(pid) + ".json";
-    const pfile = safeUnderRoot(path.join(sessRoot, expectedName), sessRoot, false, true);
+    const pfile = safeSubpath(sessRoot, expectedName, false);
     if (pfile && path.basename(pfile) === expectedName) {
       const o = readBoundedJson(pfile, 16384);
       if (o && typeof o === "object" && Number(o.pid || 0) === pid) {
-        const hit = findCand(String(o.sessionId || "").trim());
-        if (hit) return hit;
+        const res = findUniqueCand(String(o.sessionId || "").trim(), false);
+        if (res.collided) conflict = true;
+        else if (res.hit) hits.set(res.hit.uid, res.hit);
       }
     }
   }
@@ -1096,38 +1312,64 @@ function resolveByPid(pid) {
       for (const n of fds) {
         let tReal = "";
         try { tReal = fs.realpathSync(path.join(fdDir, n)); } catch { continue; }
-        if (fileMap.has(tReal)) return fileMap.get(tReal);
+        if (fileMap.has(tReal)) {
+          const c = fileMap.get(tReal);
+          hits.set(c.uid, c);
+          continue;
+        }
         const base = path.basename(tReal);
         if (kind === "agy" && presRoot && base.endsWith(".lock") && path.dirname(tReal) === presRoot) {
-          const hit = findCand(base.slice(0, -5));
-          if (hit) return hit;
+          const res = findUniqueCand(base.slice(0, -5), false);
+          if (res.collided) conflict = true;
+          else if (res.hit) hits.set(res.hit.uid, res.hit);
         }
         if (kind === "codex" && codexLocks && base.endsWith(".lock") && path.dirname(tReal) === codexLocks) {
-          const hit = findCand(base.slice(0, -5));
-          if (hit) return hit;
+          const res = findUniqueCand(base.slice(0, -5), false);
+          if (res.collided) conflict = true;
+          else if (res.hit) hits.set(res.hit.uid, res.hit);
         }
       }
     }
   }
-  return null;
+  if (conflict || hits.size !== 1) return null;
+  return hits.values().next().value;
 }
 
 let chosen = null;
 let boundBy = "";
+let pinInvalidated = false;
 
-if (pinnedId) {
-  chosen = findCand(pinnedId);
-  if (chosen) {
-    boundBy = "user";
-  } else {
-    process.stdout.write(JSON.stringify({ ok: false, reason: candidates.length ? "ambiguous" : "none", turns: [], candidates: summary }));
+if (pinnedUid) {
+  const instOk = (fgPid > 0 && Boolean(liveProcInst) && pinnedProcInst === liveProcInst) ||
+                 (fgPid === 0 && pinnedProcInst === "__EPHEMERAL__");
+  if (!instOk) {
+    pinInvalidated = true;
+  } else if (UID_RE.test(pinnedUid)) {
+    const uidMatches = candidates.filter(c => c.uid === pinnedUid);
+    if (uidMatches.length === 1) {
+      chosen = uidMatches[0];
+      boundBy = "user";
+    }
+  }
+  if (!chosen && !pinInvalidated) {
+    process.stdout.write(JSON.stringify({
+      ok: false,
+      reason: candidates.length ? "ambiguous" : "none",
+      turns: [],
+      candidates: summary,
+      procInst: liveProcInst,
+      pinInvalidated: true,
+    }));
     process.exit(0);
   }
 }
 
 if (!chosen && argvHint) {
-  chosen = findCand(argvHint);
-  if (chosen) boundBy = "argv";
+  const res = findUniqueCand(argvHint, true);
+  if (res.hit) {
+    chosen = res.hit;
+    boundBy = "argv";
+  }
 }
 
 if (!chosen && fgPid > 0) {
@@ -1137,7 +1379,14 @@ if (!chosen && fgPid > 0) {
 
 if (!chosen) {
   const reason = candidates.length > 0 ? "ambiguous" : "none";
-  process.stdout.write(JSON.stringify({ ok: false, reason, turns: [], candidates: candidates.length > 0 ? summary : [] }));
+  process.stdout.write(JSON.stringify({
+    ok: false,
+    reason,
+    turns: [],
+    candidates: candidates.length > 0 ? summary : [],
+    procInst: liveProcInst,
+    pinInvalidated,
+  }));
   process.exit(0);
 }
 
@@ -1153,17 +1402,21 @@ process.stdout.write(JSON.stringify({
   ok: true,
   agent: kind,
   sessionId: chosen.id,
+  sessionUid: chosen.uid,
   sessionLabel: chosen.label,
   boundBy,
+  procInst: liveProcInst,
+  pinInvalidated,
   turns,
   candidates: summary,
 }));
 `;
 
-export function splitMarkdown(md, truncatedNotice = "") {
+export function splitMarkdown(md, truncatedNotice = "", preTruncated = false) {
   let cleaned = sanitizeText(md);
+  const wasTruncated = Boolean(preTruncated) || cleaned.length > MAX_TURN_CHARS;
   if (cleaned.length > MAX_TURN_CHARS) {
-    cleaned = cleaned.slice(0, MAX_TURN_CHARS) + truncatedNotice;
+    cleaned = cleaned.slice(0, MAX_TURN_CHARS);
   }
   const lines = cleaned.split("\n");
   const segments = [];
@@ -1226,9 +1479,13 @@ export function splitMarkdown(md, truncatedNotice = "") {
       index: codeIndex,
       lang: fenceLang,
       code: codeLines.join("\n"),
+      rawTruncated: wasTruncated,
     });
   } else {
     flushProse();
+  }
+  if (wasTruncated && truncatedNotice && truncatedNotice.trim()) {
+    segments.push({ kind: "md", text: truncatedNotice.trim() });
   }
   return segments;
 }
@@ -1291,7 +1548,9 @@ export default class FolioReader extends View {
     this.pendingReactiveKey = "";
     this.currentBindSlot = "";
     this.currentBindPersistable = false;
+    this.currentProcInst = "";
     this.sessionId = "";
+    this.sessionUid = "";
     this.boundBy = "";
     this.sessionCandidates = [];
     this.pickingSession = false;
@@ -1316,12 +1575,23 @@ export default class FolioReader extends View {
   loadPinnedSessions() {
     const map = new Map();
     try {
-      const raw = localStorage.getItem("folio.pinnedSessions");
+      localStorage.removeItem("folio.pinnedSessions");
+      const raw = localStorage.getItem("folio.pinnedSessions.v2");
       if (raw) {
         const obj = JSON.parse(raw);
         if (obj && typeof obj === "object") {
           for (const [k, v] of Object.entries(obj)) {
-            if (typeof v === "string" && SAFE_SESSION_ID_RE.test(v)) map.set(k, v);
+            if (
+              v &&
+              typeof v === "object" &&
+              typeof v.uid === "string" &&
+              /^[0-9a-f]{24}$/.test(v.uid) &&
+              typeof v.procInst === "string" &&
+              v.procInst.length > 4 &&
+              v.procInst.length <= 160
+            ) {
+              map.set(k, { uid: v.uid, procInst: v.procInst });
+            }
           }
         }
       }
@@ -1329,17 +1599,29 @@ export default class FolioReader extends View {
     return map;
   }
 
-  savePinnedSession(slotKey, sessionId) {
-    if (!slotKey || !SAFE_SESSION_ID_RE.test(sessionId)) return;
+  persistPinnedMap() {
+    try {
+      localStorage.setItem("folio.pinnedSessions.v2", JSON.stringify(Object.fromEntries(this.pinnedSessions)));
+    } catch {}
+  }
+
+  savePinnedSession(slotKey, uid, procInst) {
+    if (!slotKey || !/^[0-9a-f]{24}$/.test(uid) || !procInst || procInst === "__EPHEMERAL__") return;
     if (this.pinnedSessions.has(slotKey)) this.pinnedSessions.delete(slotKey);
-    this.pinnedSessions.set(slotKey, sessionId);
+    this.pinnedSessions.set(slotKey, { uid, procInst });
     while (this.pinnedSessions.size > 32) {
       const oldest = this.pinnedSessions.keys().next().value;
       this.pinnedSessions.delete(oldest);
     }
-    try {
-      localStorage.setItem("folio.pinnedSessions", JSON.stringify(Object.fromEntries(this.pinnedSessions)));
-    } catch {}
+    this.persistPinnedMap();
+  }
+
+  deletePinnedSession(slotKey) {
+    if (!slotKey) return;
+    this.ephemeralPins.delete(slotKey);
+    if (this.pinnedSessions.delete(slotKey)) {
+      this.persistPinnedMap();
+    }
   }
 
   L() {
@@ -1459,8 +1741,10 @@ export default class FolioReader extends View {
                   this.turnIdx = 0;
                   this.copiedKey = null;
                   this.sessionId = "";
+                  this.sessionUid = "";
                   this.boundBy = "";
                   this.pickingSession = false;
+                  this.currentProcInst = "";
                   this.activeProcSig = sig;
                   cxAsync.notify();
                   this.refresh(cxAsync, true);
@@ -1514,16 +1798,17 @@ export default class FolioReader extends View {
     return { fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
   }
 
-  async runExtractor(target, procInfo, pinnedId) {
+  async runExtractor(target, procInfo, pinnedUid, pinnedProcInst) {
     const kind = target.agentKind;
     const effectiveCwd = procInfo.fgCwd || target.cwd;
     if (!kind || !/^(agy|claude|codex|pi|omp)$/.test(kind) || !effectiveCwd) {
-      return { ok: false, reason: "invalid", turns: [], candidates: [] };
+      return { ok: false, reason: "invalid", turns: [], candidates: [], procInst: "" };
     }
-    const safePin = pinnedId && SAFE_SESSION_ID_RE.test(pinnedId) ? pinnedId : "";
+    const safeUid = pinnedUid && /^[0-9a-f]{24}$/.test(pinnedUid) ? pinnedUid : "";
+    const safeInst = typeof pinnedProcInst === "string" && pinnedProcInst.length <= 160 ? pinnedProcInst : "";
     const safeHint = procInfo.argvHint && SAFE_SESSION_ID_RE.test(procInfo.argvHint) ? procInfo.argvHint : "";
     const effectivePid = procInfo.fgPid || procInfo.rootPid || 0;
-    const posArgs = [kind, effectiveCwd, String(effectivePid), safeHint, safePin];
+    const posArgs = [kind, effectiveCwd, String(effectivePid), safeHint, safeUid, safeInst];
 
     const opts = target.machine ? { on: target.machine, timeout: 8000 } : { timeout: 8000 };
     const pyArgs = ["-c", PY_EXTRACTOR, "--", ...posArgs];
@@ -1561,11 +1846,13 @@ export default class FolioReader extends View {
       this.copiedKey = null;
       this.error = null;
       this.sessionId = "";
+      this.sessionUid = "";
       this.boundBy = "";
       this.sessionCandidates = [];
       this.pickingSession = false;
       this.currentBindSlot = "";
       this.currentBindPersistable = false;
+      this.currentProcInst = "";
       this.activeProcSig = "";
     }
     this.activePaneIdentity = paneIdentity;
@@ -1669,35 +1956,56 @@ export default class FolioReader extends View {
           this.activeProcSig = procSig;
 
           const effectiveCwd = procInfo.fgCwd || target.cwd;
-          const persistable = procInfo.fgPid > 0;
+          const effectivePid = procInfo.fgPid || procInfo.rootPid || 0;
+          const persistable = effectivePid > 0;
           const bindSlot = persistable
-            ? `${target.machine ?? "local"}|${target.terminal ?? ""}|fgpid:${procInfo.fgPid}|${target.agentKind}|${normPathKey(effectiveCwd)}`
-            : `${target.machine ?? "local"}|${target.terminal ?? ""}|ephem:${procInfo.rootPid}:${procInfo.termCreatedMs}|${target.agentKind}|${normPathKey(effectiveCwd)}`;
+            ? `${target.machine ?? "local"}|${target.terminal ?? ""}|pid:${effectivePid}|${target.agentKind}|${normPathKey(effectiveCwd)}`
+            : `${target.machine ?? "local"}|${target.terminal ?? ""}|ephem:${procInfo.termCreatedMs}|${target.agentKind}|${normPathKey(effectiveCwd)}`;
           if (this.currentBindSlot && this.currentBindSlot !== bindSlot) {
             this.turns = [];
             this.turnIdx = 0;
             this.sessionId = "";
+            this.sessionUid = "";
             this.boundBy = "";
             this.pickingSession = false;
+            this.currentProcInst = "";
           }
           this.currentBindSlot = bindSlot;
           this.currentBindPersistable = persistable;
-          const pinnedId = persistable
-            ? this.pinnedSessions.get(bindSlot) || ""
-            : this.ephemeralPins.get(bindSlot) || "";
+          let pinnedUid = "";
+          let pinnedProcInst = "";
+          if (persistable) {
+            const saved = this.pinnedSessions.get(bindSlot);
+            if (saved) {
+              pinnedUid = saved.uid;
+              pinnedProcInst = saved.procInst;
+            }
+          } else {
+            const ephemUid = this.ephemeralPins.get(bindSlot) || "";
+            if (ephemUid) {
+              pinnedUid = ephemUid;
+              pinnedProcInst = "__EPHEMERAL__";
+            }
+          }
 
           const syncKey = `${paneIdentity}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
           this.lastTargetKey = syncKey;
           this.pendingReactiveKey = syncKey;
 
-          const parsed = await this.runExtractor(target, procInfo, pinnedId);
+          const parsed = await this.runExtractor(target, procInfo, pinnedUid, pinnedProcInst);
           if (this.closed || myReq !== this.reqSeq) return;
+
+          this.currentProcInst = typeof parsed?.procInst === "string" ? parsed.procInst : "";
+          if (parsed?.pinInvalidated) {
+            this.deletePinnedSession(bindSlot);
+          }
 
           this.sessionCandidates = Array.isArray(parsed?.candidates) ? parsed.candidates : [];
           this.sourceLabel = `${target.machine ?? L2.localWin} · ${String(parsed?.agent || target.agentKind).toUpperCase()}`;
 
           if (parsed?.ok) {
             this.sessionId = String(parsed.sessionId || "");
+            this.sessionUid = String(parsed.sessionUid || "");
             this.boundBy = String(parsed.boundBy || "");
             this.pickingSession = false;
             const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
@@ -1709,6 +2017,7 @@ export default class FolioReader extends View {
             this.turns = [];
             this.turnIdx = 0;
             this.sessionId = "";
+            this.sessionUid = "";
             this.boundBy = "";
             this.pickingSession = true;
             this.error = null;
@@ -1716,6 +2025,7 @@ export default class FolioReader extends View {
             this.turns = [];
             this.turnIdx = 0;
             this.sessionId = "";
+            this.sessionUid = "";
             this.boundBy = "";
             this.pickingSession = false;
             this.error = L2.noCwdMatch(target.agentKind);
@@ -1743,12 +2053,12 @@ export default class FolioReader extends View {
     return tail.slice(0, 8);
   }
 
-  bindCandidateSession(cx, candId) {
-    if (!this.currentBindSlot || !SAFE_SESSION_ID_RE.test(candId)) return;
-    if (this.currentBindPersistable) {
-      this.savePinnedSession(this.currentBindSlot, candId);
+  bindCandidateSession(cx, candUid) {
+    if (!this.currentBindSlot || !/^[0-9a-f]{24}$/.test(candUid)) return;
+    if (this.currentBindPersistable && this.currentProcInst) {
+      this.savePinnedSession(this.currentBindSlot, candUid, this.currentProcInst);
     } else {
-      this.ephemeralPins.set(this.currentBindSlot, candId);
+      this.ephemeralPins.set(this.currentBindSlot, candUid);
     }
     this.pickingSession = false;
     this.turns = [];
@@ -1819,7 +2129,7 @@ export default class FolioReader extends View {
       )
       .children(
         this.sessionCandidates.map((cand, i) => {
-          const active = this.sessionId === cand.id;
+          const active = this.sessionUid ? this.sessionUid === cand.uid : this.sessionId === cand.id;
           const shortId = this.shortSessionId(cand.id);
           return h_flex()
             .id(`cand-row-${i}`)
@@ -1836,7 +2146,7 @@ export default class FolioReader extends View {
             .cursor_pointer()
             .hover((s) => s.bg(t.hover))
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => this.bindCandidateSession(cx, cand.id))
+            .on_click((_e, cx) => this.bindCandidateSession(cx, cand.uid))
             .child(
               h_flex()
                 .gap(8)
@@ -2098,10 +2408,13 @@ export default class FolioReader extends View {
     }
 
     const current = this.turns[this.turnIdx] ?? null;
+    const turnWasTruncated =
+      Boolean(current?.rawTruncated) ||
+      Boolean(current && sanitizeText(current.text).length > MAX_TURN_CHARS);
     const segments = current
       ? current.rawCodeOnly
-        ? [{ kind: "code", index: 1, lang: "bash", code: current.text, rawTruncated: Boolean(current.rawTruncated) }]
-        : splitMarkdown(current.text, L.truncatedNotice)
+        ? [{ kind: "code", index: 1, lang: "bash", code: current.text, rawTruncated: turnWasTruncated }]
+        : splitMarkdown(current.text, L.truncatedNotice, turnWasTruncated)
       : [];
     const codeSegments = segments.filter((s) => s.kind === "code");
     const visibleSegments = this.mode === "codes" ? codeSegments : segments;
@@ -2302,6 +2615,21 @@ export default class FolioReader extends View {
           .gap(12)
           .when(this.pickingSession && this.sessionCandidates.length > 0, (el) =>
             el.child(this.renderSessionPicker(t, liveAgentKind))
+          )
+          .when(turnWasTruncated, (el) =>
+            el.child(
+              div()
+                .id("folio-turn-trunc-banner")
+                .px(12)
+                .py(8)
+                .rounded(8)
+                .border(1)
+                .border_color(t.border)
+                .bg(t.surface ?? t.chrome)
+                .text_size(12)
+                .text_color(t.muted)
+                .child(L.rawTruncBanner)
+            )
           )
           .when(Boolean(this.error), (el) =>
             el.child(
