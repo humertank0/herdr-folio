@@ -47,13 +47,19 @@ done
 KEYS_FILE="$HOME_DIR/keys.json"
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$KEYS_FILE" <<'PY'
-import json, os, sys
+import json, os, stat, sys
 
 p = sys.argv[1]
-os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+target_p = os.path.realpath(p) if os.path.islink(p) else p
+parent_dir = os.path.dirname(target_p) or "."
+os.makedirs(parent_dir, exist_ok=True)
+
+orig_mode = 0o600
 data = {"global": {}}
-if os.path.exists(p):
-    with open(p, "r", encoding="utf-8") as fp:
+if os.path.exists(target_p):
+    st = os.stat(target_p)
+    orig_mode = stat.S_IMODE(st.st_mode)
+    with open(target_p, "r", encoding="utf-8") as fp:
         raw = fp.read().strip()
         if raw:
             data = json.loads(raw)
@@ -72,14 +78,16 @@ for k, v in [("alt-`", "mod.open:folio"), ("ctrl-shift-y", "mod.open:folio"), ("
     else:
         print(f"Kept existing binding for {k}: {g[k]}")
 
-tmp = f"{p}.tmp.{os.getpid()}"
+tmp = os.path.join(parent_dir, f".{os.path.basename(target_p)}.tmp.{os.getpid()}")
 try:
-    with open(tmp, "w", encoding="utf-8") as fp:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchmod(fd, orig_mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fp:
         json.dump(data, fp, indent=2, ensure_ascii=False)
         fp.write("\n")
         fp.flush()
         os.fsync(fp.fileno())
-    os.replace(tmp, p)
+    os.replace(tmp, target_p)
 finally:
     if os.path.exists(tmp):
         try:

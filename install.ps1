@@ -30,7 +30,9 @@ foreach ($fileName in @("mod.json", "main.js", ".herdr-folio")) {
 }
 
 $keysPath = Join-Path $HomeDir "keys.json"
+$existingAcl = $null
 if (Test-Path -LiteralPath $keysPath) {
+    try { $existingAcl = Get-Acl -LiteralPath $keysPath } catch { $existingAcl = $null }
     $rawKeys = Get-Content -LiteralPath $keysPath -Raw -Encoding UTF8
     $keys = if ([string]::IsNullOrWhiteSpace($rawKeys)) { @{ global = @{} } } else { $rawKeys | ConvertFrom-Json -AsHashtable }
 } else {
@@ -60,6 +62,9 @@ $json = ($keys | ConvertTo-Json -Depth 10) + "`n"
 $keysTmp = "$keysPath.tmp.$PID"
 try {
     [System.IO.File]::WriteAllText($keysTmp, $json, [System.Text.UTF8Encoding]::new($false))
+    if ($null -ne $existingAcl) {
+        try { Set-Acl -LiteralPath $keysTmp -AclObject $existingAcl } catch {}
+    }
     [System.IO.File]::Move($keysTmp, $keysPath, $true)
 } finally {
     if (Test-Path -LiteralPath $keysTmp) {

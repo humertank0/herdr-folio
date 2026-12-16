@@ -13,12 +13,16 @@ import {
   run,
   settings,
   spaces,
+  terminals,
   theme,
   window,
 } from "herdr";
 
-const MAX_TURN_CHARS = 80000;
-const MAX_SEGMENTS = 60;
+export const MAX_TURN_CHARS = 80000;
+export const MAX_SEGMENTS = 60;
+export const MAX_CODE_CARD_LINES = 400;
+export const MAX_TOTAL_CODE_LINES = 800;
+export const MAX_CODE_LINE_CHARS = 4000;
 
 // Strict allowlist of recognized coding agents; never pass arbitrary terminal-reported strings to child processes
 const KNOWN_AGENT_MAP = new Map([
@@ -34,11 +38,62 @@ const KNOWN_AGENT_MAP = new Map([
   ["oh-my-pi", "omp"],
 ]);
 
+const SAFE_SESSION_ID_RE = /^(?!\.\.?$)(?!.*\.\.)[A-Za-z0-9._-]{1,128}$/;
+
 export function normalizeAgentKind(app, programKey) {
   for (const raw of [app, programKey]) {
     if (typeof raw !== "string") continue;
     const clean = raw.trim().toLowerCase();
     if (KNOWN_AGENT_MAP.has(clean)) return KNOWN_AGENT_MAP.get(clean);
+  }
+  return "";
+}
+
+export function normPathKey(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  let s = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (/^[a-zA-Z]:/.test(s)) s = s.toLowerCase();
+  return s;
+}
+
+export function extractArgvSessionHint(argv) {
+  if (!Array.isArray(argv)) return "";
+  const flags = new Set([
+    "--resume",
+    "-r",
+    "--session",
+    "--session-id",
+    "--conversation",
+    "--conversation-id",
+    "--restore",
+  ]);
+  const cleanToken = (val, allowJsonlPath = false) => {
+    if (typeof val !== "string") return "";
+    let v = val.trim();
+    if (!v || v.startsWith("-") || v.includes("..")) return "";
+    v = v.replace(/\\/g, "/");
+    if (v.includes("/")) {
+      if (!allowJsonlPath || !v.endsWith(".jsonl")) return "";
+      v = v.split("/").pop() || "";
+    }
+    if (v.endsWith(".jsonl")) v = v.slice(0, -6);
+    return SAFE_SESSION_ID_RE.test(v) ? v : "";
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i] ?? "").trim();
+    if (!a) continue;
+    const eq = a.indexOf("=");
+    if (eq > 0) {
+      const f = a.slice(0, eq);
+      if (flags.has(f)) {
+        const hit = cleanToken(a.slice(eq + 1), f === "--restore" || f === "--session");
+        if (hit) return hit;
+      }
+    }
+    if ((flags.has(a) || (i > 0 && a === "resume")) && i + 1 < argv.length) {
+      const hit = cleanToken(argv[i + 1], a === "--restore" || a === "--session");
+      if (hit) return hit;
+    }
   }
   return "";
 }
@@ -59,6 +114,10 @@ const I18N = {
     split: "◫ Split Right",
     copy: "Copy",
     copied: "✓ Copied",
+    copyShown: "Copy shown",
+    copiedShown: "✓ Shown copied",
+    copyFull: (n) => `Copy all (${n} lines)`,
+    copiedFull: "✓ All copied",
     copyOne: "Copy 1-line",
     copiedOne: "✓ 1-line",
     lines: (n) => `${n} ${n === 1 ? "line" : "lines"}`,
@@ -69,10 +128,16 @@ const I18N = {
     noTerm: "No active terminal found.",
     offline: (m) => `Machine "${m}" is currently unreachable. Switch to Clipboard mode or reconnect.`,
     notAgent: "The focused pane is not a supported coding agent (agy, claude, codex, pi, omp). Switch to Terminal or Clipboard mode.",
-    noCwdMatch: (a) => `No ${a.toUpperCase()} transcript matched this pane's working folder. Switch to Terminal or Clipboard mode.`,
+    noCwdMatch: (a) => `No ${a.toUpperCase()} transcript matched this pane's exact working folder. Switch to Terminal or Clipboard mode.`,
+    ambiguousTitle: (a) => `Multiple (or unconfirmed) ${a.toUpperCase()} sessions exist in this folder. Pick the session ID for this terminal:`,
+    switchSession: (shortId) => `#${shortId} ▾`,
+    cancelPick: "Cancel",
+    sessionBoundEmpty: (shortId) => `Bound to session #${shortId} — no assistant replies recorded in this session yet.`,
     readErr: (msg) => `Read error: ${msg}`,
     noCodeInTurn: "No fenced code blocks in this reply (use ◀ Prev to check earlier replies).",
-    truncatedNotice: "\n\n*(Note: Very long output was truncated to keep rendering fast.)*",
+    truncatedNotice: "\n\n*(Note: Very long output was truncated at 80,000 chars to keep rendering fast.)*",
+    cardTruncBanner: (shown, total) => `⚠ Preview capped at ${shown} of ${total} lines (4,000 chars/line max) to keep UI responsive.`,
+    rawTruncBanner: "⚠ Input exceeded 80,000 characters and was truncated to keep UI responsive.",
     empty: "Nothing to show yet.",
     hint: "Click Copy (or press 1-9) to copy unwrapped code · [ / ] switches turns · r refreshes",
     langBtn: "中文",
@@ -92,6 +157,10 @@ const I18N = {
     split: "◫ 右侧分屏",
     copy: "复制代码",
     copied: "✓ 已复制",
+    copyShown: "复制当前预览",
+    copiedShown: "✓ 已复制预览",
+    copyFull: (n) => `复制全部 (${n} 行)`,
+    copiedFull: "✓ 已复制全部",
     copyOne: "复制为单行",
     copiedOne: "✓ 已合并单行",
     lines: (n) => `${n} 行`,
@@ -102,10 +171,16 @@ const I18N = {
     noTerm: "未找到活动终端",
     offline: (m) => `远端机器 "${m}" 当前未连接或不可达，可切换到「剪贴板」模式使用。`,
     notAgent: "当前焦点终端不是受支持的 Agent 会话（agy / claude / codex / pi / omp），已禁止跨会话读取；可切换到「终端清洗」或「剪贴板」模式。",
-    noCwdMatch: (a) => `未找到与当前工作目录精确绑定的 ${a.toUpperCase()} 会话记录（不会读取其他项目目录的会话）；可切换到「终端清洗」或「剪贴板」模式。`,
+    noCwdMatch: (a) => `未找到与当前工作目录精确匹配的 ${a.toUpperCase()} 会话记录（绝不跨目录回退读取）；可切换到「终端清洗」或「剪贴板」模式。`,
+    ambiguousTitle: (a) => `当前目录下存在多个（或未能通过进程 ID 自动唯一确认的）${a.toUpperCase()} 会话，请点击绑定当前终端对应的会话 ID：`,
+    switchSession: (shortId) => `#${shortId} ▾`,
+    cancelPick: "取消切换",
+    sessionBoundEmpty: (shortId) => `已精确绑定会话 #${shortId}，该会话目前尚无 AI 回复内容。`,
     readErr: (msg) => `读取失败: ${msg}`,
     noCodeInTurn: "当前这条回复里没有代码块（可点 ◀ 旧 查看上一条回复）。",
-    truncatedNotice: "\n\n*(注：单条超长内容已截断以保证流畅渲染)*",
+    truncatedNotice: "\n\n*(注：单条超长内容已按 80,000 字符截断以保证流畅渲染)*",
+    cardTruncBanner: (shown, total) => `⚠ 为防大文本卡顿，当前仅渲染前 ${shown} / 共 ${total} 行（单行上限 4,000 字符）。`,
+    rawTruncBanner: "⚠ 输入内容超过 80,000 字符上限，已自动截断以防界面卡顿。",
     empty: "暂无内容。",
     hint: "点击右上角「复制代码」或按数字键 1-9 秒复制无折行纯净命令 · 按 [ / ] 切换历史回复 · r 刷新",
     langBtn: "EN",
@@ -147,22 +222,35 @@ export function sanitizeText(raw) {
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
 }
 
-// Strict workspace-bound Python extractor:
-// - Expects `-- <kind> <cwd> <title>`
-// - Only inspects the exact requested agent kind
-// - Strictly verifies workspace `cwd` ownership; NEVER falls back to unrelated projects
+export function clampRawInput(raw) {
+  const clean = sanitizeText(raw);
+  if (clean.length > MAX_TURN_CHARS) {
+    return { text: clean.slice(0, MAX_TURN_CHARS), truncated: true };
+  }
+  return { text: clean, truncated: false };
+}
+
+// Strict session-ID & workspace-bound Python extractor:
+// Args after `--`: <kind> <cwd> <fg_pid> <term_created_ms> <argv_hint> <pinned_id> <peer_count>
 export const PY_EXTRACTOR = `
-import sys, os, glob, json, sqlite3
+import sys, os, re, glob, json, sqlite3, datetime
 from urllib.parse import unquote, urlparse
 
 argv = sys.argv[2:] if (len(sys.argv) > 1 and sys.argv[1] == "--") else sys.argv[1:]
-kind  = (argv[0] if len(argv) > 0 else "").strip()
-cwd   = (argv[1] if len(argv) > 1 else "").strip()
-title = (argv[2] if len(argv) > 2 else "").strip()
+kind         = (argv[0] if len(argv) > 0 else "").strip()
+cwd          = (argv[1] if len(argv) > 1 else "").strip()
+fg_pid       = int(argv[2]) if (len(argv) > 2 and argv[2].isdigit()) else 0
+term_created = int(argv[3]) if (len(argv) > 3 and argv[3].isdigit()) else 0
+argv_hint    = (argv[4] if len(argv) > 4 else "").strip()
+pinned_id    = (argv[5] if len(argv) > 5 else "").strip()
+peer_count   = int(argv[6]) if (len(argv) > 6 and argv[6].isdigit()) else 1
 
 ALLOWED = {"agy", "claude", "codex", "pi", "omp"}
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SAFE_ID_RE = re.compile(r"^(?!\\.\\.?$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,128}$")
+
 if kind not in ALLOWED or not cwd:
-    print(json.dumps({"ok": False, "turns": []}))
+    print(json.dumps({"ok": False, "reason": "invalid", "turns": [], "candidates": []}))
     sys.exit(0)
 
 is_win = (os.name == "nt")
@@ -183,22 +271,55 @@ def norm_path(p):
 
 target_cwd = norm_path(cwd)
 if not target_cwd:
-    print(json.dumps({"ok": False, "turns": []}))
+    print(json.dumps({"ok": False, "reason": "invalid", "turns": [], "candidates": []}))
     sys.exit(0)
 
-def head_lines(path, count=25, max_line=524288):
-    out = []
+def safe_under_root(candidate, root):
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as fp:
-            for _ in range(count):
-                line = fp.readline()
-                if not line:
-                    break
-                if len(line) <= max_line:
-                    out.append(line)
+        if not os.path.exists(root) or not os.path.exists(candidate):
+            return None
+        real_root = os.path.realpath(root)
+        real_cand = os.path.realpath(candidate)
+        if not os.path.isfile(real_cand):
+            return None
+        nr = os.path.normcase(real_root)
+        nc = os.path.normcase(real_cand)
+        if nc == nr or os.path.commonpath([nr, nc]) != nr:
+            return None
+        return real_cand
     except Exception:
-        pass
-    return out
+        return None
+
+def safe_dir_under_root(candidate, root):
+    try:
+        if not os.path.exists(root) or not os.path.exists(candidate):
+            return None
+        real_root = os.path.realpath(root)
+        real_cand = os.path.realpath(candidate)
+        if not os.path.isdir(real_cand):
+            return None
+        nr = os.path.normcase(real_root)
+        nc = os.path.normcase(real_cand)
+        if nc == nr or os.path.commonpath([nr, nc]) != nr:
+            return None
+        return real_cand
+    except Exception:
+        return None
+
+# Bounded byte-chunk header reader: never reads an unbounded multi-MB single line into memory
+def head_lines(path, count=25, max_bytes=65536, max_line=65536):
+    try:
+        with open(path, "rb") as fp:
+            raw = fp.read(max_bytes + 1)
+        if not raw:
+            return []
+        chunk = raw[:max_bytes]
+        lines = chunk.decode("utf-8", errors="ignore").splitlines()
+        if len(raw) > max_bytes and not chunk.endswith((b"\\n", b"\\r")):
+            lines = lines[:-1]
+        return [l for l in lines[:count] if l and len(l) <= max_line]
+    except Exception:
+        return []
 
 def tail_lines(path, max_bytes=1500000, max_line=524288):
     try:
@@ -211,7 +332,7 @@ def tail_lines(path, max_bytes=1500000, max_line=524288):
         lines = raw.decode("utf-8", errors="ignore").splitlines()
         if start > 0 and lines:
             lines = lines[1:]
-        return [l for l in lines if len(l) <= max_line]
+        return [l for l in lines if l and len(l) <= max_line]
     except Exception:
         return []
 
@@ -219,7 +340,15 @@ def cap(s, limit=80000):
     s = s.strip()
     return s[:limit] if len(s) > limit else s
 
-def agy_turns(path):
+def fmt_mtime(ms):
+    try:
+        return datetime.datetime.fromtimestamp(ms / 1000.0).strftime("%m-%d %H:%M")
+    except Exception:
+        return ""
+
+def parse_agy_turns(path):
+    if not path:
+        return []
     turns = []
     for line in tail_lines(path):
         if "PLANNER_RESPONSE" not in line:
@@ -234,19 +363,8 @@ def agy_turns(path):
                 turns.append({"time": str(o.get("created_at") or ""), "text": cap(c)})
     return turns[-10:]
 
-def codex_match_and_turns(path):
-    matched = False
-    for line in head_lines(path, 10):
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        if o.get("type") == "session_meta":
-            scwd = norm_path((o.get("payload") or {}).get("cwd") or "")
-            if scwd == target_cwd:
-                matched = True
-            break
-    if not matched:
+def parse_codex_turns(path):
+    if not path:
         return []
     turns = []
     for line in tail_lines(path):
@@ -267,32 +385,8 @@ def codex_match_and_turns(path):
                 turns.append({"time": str(o.get("timestamp") or ""), "text": cap(txt)})
     return turns[-10:]
 
-def claude_match_and_turns(path):
-    matched = False
-    for line in head_lines(path, 30):
-        if '"cwd"' not in line:
-            continue
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        scwd = norm_path(o.get("cwd") or "")
-        if scwd:
-            matched = (scwd == target_cwd)
-            break
-    if not matched:
-        for line in tail_lines(path, 262144):
-            if '"cwd"' not in line:
-                continue
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            scwd = norm_path(o.get("cwd") or "")
-            if scwd:
-                matched = (scwd == target_cwd)
-                break
-    if not matched:
+def parse_claude_turns(path):
+    if not path:
         return []
     turns = []
     for line in tail_lines(path):
@@ -317,18 +411,8 @@ def claude_match_and_turns(path):
                 turns.append({"time": str(o.get("timestamp") or ""), "text": cap(txt)})
     return turns[-10:]
 
-def pi_match_and_turns(path):
-    matched = False
-    for line in head_lines(path, 10):
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        if o.get("type") == "session":
-            scwd = norm_path(o.get("cwd") or "")
-            matched = (scwd == target_cwd)
-            break
-    if not matched:
+def parse_pi_turns(path):
+    if not path:
         return []
     turns = []
     for line in tail_lines(path):
@@ -354,82 +438,273 @@ def pi_match_and_turns(path):
     return turns[-10:]
 
 home = os.path.expanduser("~")
-picked = None
+candidates = []
 
 if kind == "agy":
     db_path = os.path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db")
     brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
-    conv_ids = []
-    if os.path.exists(db_path):
+    if os.path.isfile(db_path) and os.path.isdir(brain_root):
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             rows = con.execute(
-                "SELECT conversation_id, title, workspace_uris FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 60"
+                "SELECT conversation_id, title, workspace_uris, step_count, not_fully_idle FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 60"
             ).fetchall()
             con.close()
-            exact = []
-            sub = []
-            for cid, rtitle, ws_raw in rows:
+            for cid, rtitle, ws_raw, step_count, active_flag in rows:
+                if not isinstance(cid, str) or not UUID_RE.match(cid):
+                    continue
                 try:
                     uris = json.loads(ws_raw or "[]")
                 except Exception:
                     uris = []
                 norm_uris = [norm_path(u) for u in uris if u]
-                t_match = bool(title and rtitle and rtitle.strip() in title)
-                if target_cwd in norm_uris:
-                    exact.append((1 if t_match else 0, cid))
-                elif t_match and any(target_cwd.startswith(u + "/") for u in norm_uris if u):
-                    sub.append((1, cid))
-            exact.sort(key=lambda x: x[0], reverse=True)
-            conv_ids = [cid for _, cid in exact] + [cid for _, cid in sub]
+                # Strict exact workspace match ONLY (no parent-dir or title-substring fallback)
+                if target_cwd not in norm_uris:
+                    continue
+                p1 = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript_full.jsonl")
+                p2 = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript.jsonl")
+                if os.path.lexists(p1) and not safe_under_root(p1, brain_root):
+                    continue
+                if os.path.lexists(p2) and not safe_under_root(p2, brain_root):
+                    continue
+                real_f = safe_under_root(p1, brain_root) or safe_under_root(p2, brain_root)
+                cdir = safe_dir_under_root(os.path.join(brain_root, cid), brain_root)
+                if not real_f and not (cdir and bool(active_flag)):
+                    continue
+                mtime_ms = int(os.path.getmtime(real_f or cdir) * 1000)
+                lbl = (rtitle or "").strip() or f"Conversation {cid[:8]}"
+                candidates.append({"id": cid, "stem": cid, "file": real_f, "mtimeMs": mtime_ms, "label": lbl[:80]})
         except Exception:
-            conv_ids = []
-    for cid in conv_ids[:8]:
-        f1 = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript_full.jsonl")
-        f2 = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript.jsonl")
-        f = f1 if os.path.exists(f1) else (f2 if os.path.exists(f2) else None)
-        if f:
-            t = agy_turns(f)
-            if t:
-                picked = {"ok": True, "agent": "agy", "turns": t}
-                break
+            candidates = []
 elif kind == "codex":
-    files = sorted(glob.glob(os.path.join(home, ".codex/sessions/*/*/*/*.jsonl")), key=os.path.getmtime, reverse=True)
-    for f in files[:30]:
-        t = codex_match_and_turns(f)
-        if t:
-            picked = {"ok": True, "agent": "codex", "turns": t}
-            break
+    codex_root = os.path.join(home, ".codex", "sessions")
+    files = sorted(glob.glob(os.path.join(codex_root, "*/*/*/*.jsonl")), key=os.path.getmtime, reverse=True)
+    for f in files[:40]:
+        real_f = safe_under_root(f, codex_root)
+        if not real_f:
+            continue
+        stem = os.path.splitext(os.path.basename(real_f))[0]
+        sid = ""
+        matched = False
+        for line in head_lines(real_f, 10):
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if o.get("type") == "session_meta":
+                pl = o.get("payload") or {}
+                matched = (norm_path(pl.get("cwd") or "") == target_cwd)
+                sid = str(pl.get("id") or stem).strip()
+                break
+        if matched and SAFE_ID_RE.match(sid):
+            mtime_ms = int(os.path.getmtime(real_f) * 1000)
+            candidates.append({"id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Codex {fmt_mtime(mtime_ms)}"})
 elif kind == "claude":
-    files = sorted(glob.glob(os.path.join(home, ".claude/projects/*/*.jsonl")), key=os.path.getmtime, reverse=True)
-    for f in files[:30]:
-        t = claude_match_and_turns(f)
-        if t:
-            picked = {"ok": True, "agent": "claude", "turns": t}
-            break
+    claude_root = os.path.join(home, ".claude", "projects")
+    files = sorted(glob.glob(os.path.join(claude_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
+    for f in files[:40]:
+        real_f = safe_under_root(f, claude_root)
+        if not real_f:
+            continue
+        stem = os.path.splitext(os.path.basename(real_f))[0]
+        matched = False
+        seen_cwd = False
+        sid = stem
+        for line in head_lines(real_f, 30):
+            if '"cwd"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            raw_c = o.get("cwd")
+            if isinstance(raw_c, str) and raw_c.strip():
+                seen_cwd = True
+                matched = (norm_path(raw_c) == target_cwd)
+                if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
+                    sid = o["sessionId"].strip()
+                break
+        # Only inspect tail if head contained NO cwd record at all; never override a head mismatch
+        if not seen_cwd:
+            for line in tail_lines(real_f, 131072):
+                if '"cwd"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                raw_c = o.get("cwd")
+                if isinstance(raw_c, str) and raw_c.strip():
+                    seen_cwd = True
+                    matched = (norm_path(raw_c) == target_cwd)
+                    if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
+                        sid = o["sessionId"].strip()
+                    break
+        if matched and SAFE_ID_RE.match(sid):
+            mtime_ms = int(os.path.getmtime(real_f) * 1000)
+            candidates.append({"id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Claude {fmt_mtime(mtime_ms)}"})
 elif kind in ("pi", "omp"):
     sub_dir = ".pi" if kind == "pi" else ".omp"
-    files = sorted(glob.glob(os.path.join(home, sub_dir, "agent/sessions/*/*.jsonl")), key=os.path.getmtime, reverse=True)
-    for f in files[:30]:
-        t = pi_match_and_turns(f)
-        if t:
-            picked = {"ok": True, "agent": kind, "turns": t}
-            break
+    pi_root = os.path.join(home, sub_dir, "agent", "sessions")
+    files = sorted(glob.glob(os.path.join(pi_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
+    for f in files[:40]:
+        real_f = safe_under_root(f, pi_root)
+        if not real_f:
+            continue
+        stem = os.path.splitext(os.path.basename(real_f))[0]
+        matched = False
+        sid = stem
+        for line in head_lines(real_f, 10):
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if o.get("type") == "session":
+                matched = (norm_path(o.get("cwd") or "") == target_cwd)
+                if isinstance(o.get("id"), str) and o["id"].strip():
+                    sid = o["id"].strip()
+                break
+        if matched and SAFE_ID_RE.match(sid):
+            mtime_ms = int(os.path.getmtime(real_f) * 1000)
+            candidates.append({"id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"{kind.upper()} {fmt_mtime(mtime_ms)}"})
 
-print(json.dumps(picked or {"ok": False, "turns": []}, ensure_ascii=False))
+candidates.sort(key=lambda c: c["mtimeMs"], reverse=True)
+summary = [{"id": c["id"], "label": c["label"], "updated": fmt_mtime(c["mtimeMs"])} for c in candidates[:12]]
+
+def find_cand(tok):
+    if not tok or not SAFE_ID_RE.match(tok):
+        return None
+    for c in candidates:
+        if c["id"] == tok or c["stem"] == tok or c["stem"].endswith("_" + tok) or c["stem"].endswith("-" + tok):
+            return c
+    return None
+
+def resolve_by_pid(pid):
+    if pid <= 0:
+        return None
+    if kind == "claude":
+        sess_root = os.path.join(home, ".claude", "sessions")
+        pfile = safe_under_root(os.path.join(sess_root, f"{pid}.json"), sess_root)
+        if pfile:
+            try:
+                with open(pfile, "rb") as fp:
+                    o = json.loads(fp.read(16384).decode("utf-8", errors="ignore"))
+                if int(o.get("pid") or 0) == pid:
+                    hit = find_cand(str(o.get("sessionId") or "").strip())
+                    if hit:
+                        return hit
+            except Exception:
+                pass
+    if os.path.isdir(f"/proc/{pid}"):
+        pids = [pid]
+        try:
+            for ch_file in glob.glob(f"/proc/{pid}/task/*/children"):
+                with open(ch_file, "r", encoding="utf-8", errors="ignore") as fp:
+                    for tok in fp.read().split():
+                        if tok.isdigit() and len(pids) < 16:
+                            pids.append(int(tok))
+        except Exception:
+            pass
+        pres_root = os.path.realpath(os.path.join(home, ".gemini", "antigravity-cli", "presence"))
+        codex_locks = os.path.realpath(os.path.join(home, ".codex", "thread-writer-locks"))
+        file_map = {c["file"]: c for c in candidates if c["file"]}
+        for p in pids:
+            fd_dir = f"/proc/{p}/fd"
+            if not os.path.isdir(fd_dir):
+                continue
+            try:
+                names = os.listdir(fd_dir)[:128]
+            except Exception:
+                continue
+            for n in names:
+                try:
+                    t_real = os.path.realpath(os.path.join(fd_dir, n))
+                except Exception:
+                    continue
+                if t_real in file_map:
+                    return file_map[t_real]
+                base = os.path.basename(t_real)
+                if kind == "agy" and base.endswith(".lock") and os.path.dirname(t_real) == pres_root:
+                    hit = find_cand(base[:-5])
+                    if hit:
+                        return hit
+                if kind == "codex" and base.endswith(".lock") and os.path.dirname(t_real) == codex_locks:
+                    hit = find_cand(base[:-5])
+                    if hit:
+                        return hit
+    return None
+
+chosen = None
+bound_by = ""
+
+if pinned_id:
+    chosen = find_cand(pinned_id)
+    if chosen:
+        bound_by = "user"
+    else:
+        reason = "ambiguous" if candidates else "none"
+        print(json.dumps({"ok": False, "reason": reason, "turns": [], "candidates": summary}, ensure_ascii=False))
+        sys.exit(0)
+
+if not chosen and argv_hint:
+    chosen = find_cand(argv_hint)
+    if chosen:
+        bound_by = "argv"
+
+if not chosen and fg_pid > 0:
+    chosen = resolve_by_pid(fg_pid)
+    if chosen:
+        bound_by = "pid"
+
+if not chosen:
+    if not candidates:
+        print(json.dumps({"ok": False, "reason": "none", "turns": [], "candidates": []}, ensure_ascii=False))
+        sys.exit(0)
+    if len(candidates) == 1 and peer_count <= 1 and (term_created <= 0 or candidates[0]["mtimeMs"] + 5000 >= term_created):
+        chosen = candidates[0]
+        bound_by = "unique"
+    else:
+        print(json.dumps({"ok": False, "reason": "ambiguous", "turns": [], "candidates": summary}, ensure_ascii=False))
+        sys.exit(0)
+
+if kind == "agy":
+    turns = parse_agy_turns(chosen["file"])
+elif kind == "codex":
+    turns = parse_codex_turns(chosen["file"])
+elif kind == "claude":
+    turns = parse_claude_turns(chosen["file"])
+else:
+    turns = parse_pi_turns(chosen["file"])
+
+print(json.dumps({
+    "ok": True,
+    "agent": kind,
+    "sessionId": chosen["id"],
+    "sessionLabel": chosen["label"],
+    "boundBy": bound_by,
+    "turns": turns,
+    "candidates": summary,
+}, ensure_ascii=False))
 `;
 
-// Strict workspace-bound Node.js extractor:
-// - Expects `node --no-warnings -e <script> -- <kind> <cwd> <title>` (`--` stops Node option parsing)
-// - Only inspects the exact requested agent kind and enforces exact workspace `cwd` ownership
+// Strict session-ID & workspace-bound Node.js extractor:
+// Args after `--`: <kind> <cwd> <fg_pid> <term_created_ms> <argv_hint> <pinned_id> <peer_count>
 export const NODE_EXTRACTOR = `
 const fs = require("fs"), path = require("path"), os = require("os");
-const kind  = String(process.argv[1] || "").trim();
-const cwd   = String(process.argv[2] || "").trim();
-const title = String(process.argv[3] || "").trim();
+const kind        = String(process.argv[1] || "").trim();
+const cwd         = String(process.argv[2] || "").trim();
+const fgPid       = /^\\d+$/.test(String(process.argv[3] || "")) ? Number(process.argv[3]) : 0;
+const termCreated = /^\\d+$/.test(String(process.argv[4] || "")) ? Number(process.argv[4]) : 0;
+const argvHint    = String(process.argv[5] || "").trim();
+const pinnedId    = String(process.argv[6] || "").trim();
+const peerCount   = /^\\d+$/.test(String(process.argv[7] || "")) ? Number(process.argv[7]) : 1;
+
 const ALLOWED = new Set(["agy", "claude", "codex", "pi", "omp"]);
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const SAFE_ID_RE = /^(?!\\.\\.?$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,128}$/;
+
 if (!ALLOWED.has(kind) || !cwd) {
-  process.stdout.write(JSON.stringify({ ok: false, turns: [] }));
+  process.stdout.write(JSON.stringify({ ok: false, reason: "invalid", turns: [], candidates: [] }));
   process.exit(0);
 }
 
@@ -451,8 +726,25 @@ function normPath(p) {
 
 const targetCwd = normPath(cwd);
 if (!targetCwd) {
-  process.stdout.write(JSON.stringify({ ok: false, turns: [] }));
+  process.stdout.write(JSON.stringify({ ok: false, reason: "invalid", turns: [], candidates: [] }));
   process.exit(0);
+}
+
+function safeUnderRoot(candidate, root, wantDir = false) {
+  try {
+    if (!fs.existsSync(root) || !fs.existsSync(candidate)) return null;
+    const realRoot = fs.realpathSync(root);
+    const realCand = fs.realpathSync(candidate);
+    const st = fs.statSync(realCand);
+    if (wantDir ? !st.isDirectory() : !st.isFile()) return null;
+    const cmpRoot = isWin ? realRoot.toLowerCase() : realRoot;
+    const cmpCand = isWin ? realCand.toLowerCase() : realCand;
+    const rel = path.relative(cmpRoot, cmpCand);
+    if (!rel || rel === "." || /^\\.\\.(?:[\\\\/]|$)/.test(rel) || path.isAbsolute(rel)) return null;
+    return realCand;
+  } catch {
+    return null;
+  }
 }
 
 const home = os.homedir();
@@ -472,16 +764,21 @@ function walk(dir, depth, matchFn, out = []) {
   return out;
 }
 
-function readHeadLines(file, maxBytes = 65536, maxLines = 25, maxLine = 524288) {
+function readHeadLines(file, maxBytes = 65536, maxLines = 25, maxLine = 65536) {
   let fd = null;
   try {
     const st = fs.statSync(file);
-    const len = Math.min(st.size, maxBytes);
+    const len = Math.min(st.size, maxBytes + 1);
     if (len <= 0) return [];
     fd = fs.openSync(file, "r");
     const buf = Buffer.alloc(len);
     fs.readSync(fd, buf, 0, len, 0);
-    return buf.toString("utf8").split(/\\r?\\n/).slice(0, maxLines).filter(l => l.length > 0 && l.length <= maxLine);
+    const chunk = buf.subarray(0, Math.min(len, maxBytes));
+    let lines = chunk.toString("utf8").split(/\\r?\\n/);
+    if (len > maxBytes && chunk[chunk.length - 1] !== 10 && chunk[chunk.length - 1] !== 13) {
+      lines.pop();
+    }
+    return lines.slice(0, maxLines).filter(l => l.length > 0 && l.length <= maxLine);
   } catch { return []; }
   finally { if (fd !== null) { try { fs.closeSync(fd); } catch {} } }
 }
@@ -504,8 +801,15 @@ function readTailLines(file, maxBytes = 1500000, maxLine = 524288) {
 }
 
 const cap = (s, lim = 80000) => { const t = String(s || "").trim(); return t.length > lim ? t.slice(0, lim) : t; };
+const pad2 = (n) => String(n).padStart(2, "0");
+function fmtMtime(ms) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+}
 
 function parseAgy(file) {
+  if (!file) return [];
   const turns = [];
   for (const line of readTailLines(file)) {
     if (!line.includes("PLANNER_RESPONSE")) continue;
@@ -519,18 +823,8 @@ function parseAgy(file) {
   return turns.slice(-10);
 }
 
-function matchAndParseCodex(file) {
-  let matched = false;
-  for (const line of readHeadLines(file, 65536, 10)) {
-    try {
-      const o = JSON.parse(line);
-      if (o.type === "session_meta") {
-        matched = (normPath(o.payload && o.payload.cwd) === targetCwd);
-        break;
-      }
-    } catch {}
-  }
-  if (!matched) return [];
+function parseCodex(file) {
+  if (!file) return [];
   const turns = [];
   for (const line of readTailLines(file)) {
     if (!line.includes("response_item")) continue;
@@ -546,26 +840,8 @@ function matchAndParseCodex(file) {
   return turns.slice(-10);
 }
 
-function matchAndParseClaude(file) {
-  let matched = false;
-  let seenCwd = false;
-  for (const line of readHeadLines(file, 131072, 30)) {
-    if (!line.includes('"cwd"')) continue;
-    try {
-      const o = JSON.parse(line);
-      if (o.cwd) { seenCwd = true; matched = (normPath(o.cwd) === targetCwd); break; }
-    } catch {}
-  }
-  if (!seenCwd) {
-    for (const line of readTailLines(file, 262144)) {
-      if (!line.includes('"cwd"')) continue;
-      try {
-        const o = JSON.parse(line);
-        if (o.cwd) { matched = (normPath(o.cwd) === targetCwd); break; }
-      } catch {}
-    }
-  }
-  if (!matched) return [];
+function parseClaude(file) {
+  if (!file) return [];
   const turns = [];
   for (const line of readTailLines(file)) {
     if (!line.includes('"assistant"')) continue;
@@ -582,18 +858,8 @@ function matchAndParseClaude(file) {
   return turns.slice(-10);
 }
 
-function matchAndParsePi(file) {
-  let matched = false;
-  for (const line of readHeadLines(file, 32768, 10)) {
-    try {
-      const o = JSON.parse(line);
-      if (o.type === "session") {
-        matched = (normPath(o.cwd) === targetCwd);
-        break;
-      }
-    } catch {}
-  }
-  if (!matched) return [];
+function parsePi(file) {
+  if (!file) return [];
   const turns = [];
   for (const line of readTailLines(file)) {
     if (!line.includes('"assistant"')) continue;
@@ -610,13 +876,12 @@ function matchAndParsePi(file) {
   return turns.slice(-10);
 }
 
-let picked = null;
+const candidates = [];
 
 if (kind === "agy") {
   const dbPath = path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db");
   const brainDir = path.join(home, ".gemini", "antigravity-cli", "brain");
-  let convIds = [];
-  if (fs.existsSync(dbPath)) {
+  if (fs.existsSync(dbPath) && fs.existsSync(brainDir)) {
     let DatabaseSync;
     try {
       ({ DatabaseSync } = require("node:sqlite"));
@@ -626,53 +891,246 @@ if (kind === "agy") {
     try {
       const db = new DatabaseSync(dbPath, { readOnly: true });
       const rows = db.prepare(
-        "SELECT conversation_id, title, workspace_uris FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 60"
+        "SELECT conversation_id, title, workspace_uris, step_count, not_fully_idle FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 60"
       ).all();
       db.close();
-      const exact = [], sub = [];
       for (const r of rows) {
+        const cid = String(r.conversation_id || "");
+        if (!UUID_RE.test(cid)) continue;
         let uris = [];
         try { uris = JSON.parse(r.workspace_uris || "[]"); } catch {}
         const normUris = uris.map(normPath).filter(Boolean);
-        const tMatch = Boolean(title && r.title && title.includes(r.title.trim()));
-        if (normUris.includes(targetCwd)) exact.push({ prio: tMatch ? 1 : 0, id: r.conversation_id });
-        else if (tMatch && normUris.some(u => targetCwd.startsWith(u + "/"))) sub.push({ prio: 1, id: r.conversation_id });
+        // Strict exact workspace match ONLY (no parent-dir or title-substring fallback)
+        if (!normUris.includes(targetCwd)) continue;
+        const p1 = path.join(brainDir, cid, ".system_generated", "logs", "transcript_full.jsonl");
+        const p2 = path.join(brainDir, cid, ".system_generated", "logs", "transcript.jsonl");
+        let p1Exists = false, p2Exists = false;
+        try { fs.lstatSync(p1); p1Exists = true; } catch {}
+        try { fs.lstatSync(p2); p2Exists = true; } catch {}
+        const f1 = p1Exists ? safeUnderRoot(p1, brainDir) : null;
+        const f2 = p2Exists ? safeUnderRoot(p2, brainDir) : null;
+        if ((p1Exists && !f1) || (p2Exists && !f2)) continue;
+        const realF = f1 || f2;
+        const cdir = safeUnderRoot(path.join(brainDir, cid), brainDir, true);
+        if (!realF && !(cdir && Boolean(r.not_fully_idle))) continue;
+        const mtimeMs = Math.trunc(fs.statSync(realF || cdir).mtimeMs);
+        const lbl = String(r.title || "").trim() || ("Conversation " + cid.slice(0, 8));
+        candidates.push({ id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) });
       }
-      exact.sort((a, b) => b.prio - a.prio);
-      convIds = [...exact.map(x => x.id), ...sub.map(x => x.id)];
     } catch {}
   }
-  for (const cid of convIds.slice(0, 8)) {
-    const f1 = path.join(brainDir, cid, ".system_generated", "logs", "transcript_full.jsonl");
-    const f2 = path.join(brainDir, cid, ".system_generated", "logs", "transcript.jsonl");
-    const f = fs.existsSync(f1) ? f1 : (fs.existsSync(f2) ? f2 : null);
-    if (f) {
-      const turns = parseAgy(f);
-      if (turns.length) { picked = { ok: true, agent: "agy", turns }; break; }
+} else if (kind === "codex") {
+  const codexRoot = path.join(home, ".codex", "sessions");
+  const files = walk(codexRoot, 4, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
+  for (const c of files.slice(0, 40)) {
+    const realF = safeUnderRoot(c.full, codexRoot);
+    if (!realF) continue;
+    const stem = path.basename(realF, ".jsonl");
+    let matched = false;
+    let sid = "";
+    for (const line of readHeadLines(realF, 65536, 10)) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "session_meta") {
+          matched = (normPath(o.payload && o.payload.cwd) === targetCwd);
+          sid = String((o.payload && o.payload.id) || stem).trim();
+          break;
+        }
+      } catch {}
+    }
+    if (matched && SAFE_ID_RE.test(sid)) {
+      const mtimeMs = Math.trunc(c.mtime);
+      candidates.push({ id: sid, stem, file: realF, mtimeMs, label: "Codex " + fmtMtime(mtimeMs) });
     }
   }
-} else if (kind === "codex") {
-  const files = walk(path.join(home, ".codex", "sessions"), 4, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
-  for (const c of files.slice(0, 30)) {
-    const turns = matchAndParseCodex(c.full);
-    if (turns.length) { picked = { ok: true, agent: "codex", turns }; break; }
-  }
 } else if (kind === "claude") {
-  const files = walk(path.join(home, ".claude", "projects"), 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
-  for (const c of files.slice(0, 30)) {
-    const turns = matchAndParseClaude(c.full);
-    if (turns.length) { picked = { ok: true, agent: "claude", turns }; break; }
+  const claudeRoot = path.join(home, ".claude", "projects");
+  const files = walk(claudeRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
+  for (const c of files.slice(0, 40)) {
+    const realF = safeUnderRoot(c.full, claudeRoot);
+    if (!realF) continue;
+    const stem = path.basename(realF, ".jsonl");
+    let matched = false;
+    let seenCwd = false;
+    let sid = stem;
+    for (const line of readHeadLines(realF, 65536, 30)) {
+      if (!line.includes('"cwd"')) continue;
+      try {
+        const o = JSON.parse(line);
+        if (typeof o.cwd === "string" && o.cwd.trim()) {
+          seenCwd = true;
+          matched = (normPath(o.cwd) === targetCwd);
+          if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
+          break;
+        }
+      } catch {}
+    }
+    if (!seenCwd) {
+      for (const line of readTailLines(realF, 131072)) {
+        if (!line.includes('"cwd"')) continue;
+        try {
+          const o = JSON.parse(line);
+          if (typeof o.cwd === "string" && o.cwd.trim()) {
+            seenCwd = true;
+            matched = (normPath(o.cwd) === targetCwd);
+            if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (matched && SAFE_ID_RE.test(sid)) {
+      const mtimeMs = Math.trunc(c.mtime);
+      candidates.push({ id: sid, stem, file: realF, mtimeMs, label: "Claude " + fmtMtime(mtimeMs) });
+    }
   }
 } else if (kind === "pi" || kind === "omp") {
   const subDir = kind === "pi" ? ".pi" : ".omp";
-  const files = walk(path.join(home, subDir, "agent", "sessions"), 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
-  for (const c of files.slice(0, 30)) {
-    const turns = matchAndParsePi(c.full);
-    if (turns.length) { picked = { ok: true, agent: kind, turns }; break; }
+  const piRoot = path.join(home, subDir, "agent", "sessions");
+  const files = walk(piRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
+  for (const c of files.slice(0, 40)) {
+    const realF = safeUnderRoot(c.full, piRoot);
+    if (!realF) continue;
+    const stem = path.basename(realF, ".jsonl");
+    let matched = false;
+    let sid = stem;
+    for (const line of readHeadLines(realF, 65536, 10)) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "session") {
+          matched = (normPath(o.cwd) === targetCwd);
+          if (typeof o.id === "string" && o.id.trim()) sid = o.id.trim();
+          break;
+        }
+      } catch {}
+    }
+    if (matched && SAFE_ID_RE.test(sid)) {
+      const mtimeMs = Math.trunc(c.mtime);
+      candidates.push({ id: sid, stem, file: realF, mtimeMs, label: kind.toUpperCase() + " " + fmtMtime(mtimeMs) });
+    }
   }
 }
 
-process.stdout.write(JSON.stringify(picked || { ok: false, turns: [] }));
+candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+const summary = candidates.slice(0, 12).map(c => ({ id: c.id, label: c.label, updated: fmtMtime(c.mtimeMs) }));
+
+function findCand(tok) {
+  if (!tok || !SAFE_ID_RE.test(tok)) return null;
+  return candidates.find(c =>
+    c.id === tok || c.stem === tok || c.stem.endsWith("_" + tok) || c.stem.endsWith("-" + tok)
+  ) || null;
+}
+
+function resolveByPid(pid) {
+  if (pid <= 0) return null;
+  if (kind === "claude") {
+    const sessRoot = path.join(home, ".claude", "sessions");
+    const pfile = safeUnderRoot(path.join(sessRoot, String(pid) + ".json"), sessRoot);
+    if (pfile) {
+      try {
+        const raw = fs.readFileSync(pfile, "utf8").slice(0, 16384);
+        const o = JSON.parse(raw);
+        if (Number(o.pid || 0) === pid) {
+          const hit = findCand(String(o.sessionId || "").trim());
+          if (hit) return hit;
+        }
+      } catch {}
+    }
+  }
+  if (!isWin && fs.existsSync("/proc/" + pid)) {
+    const pids = [pid];
+    try {
+      const tasksDir = "/proc/" + pid + "/task";
+      for (const tid of fs.readdirSync(tasksDir)) {
+        const chFile = path.join(tasksDir, tid, "children");
+        if (fs.existsSync(chFile)) {
+          for (const tok of fs.readFileSync(chFile, "utf8").split(/\\s+/)) {
+            if (/^\\d+$/.test(tok) && pids.length < 16) pids.push(Number(tok));
+          }
+        }
+      }
+    } catch {}
+    let presRoot = "", codexLocks = "";
+    try { presRoot = fs.realpathSync(path.join(home, ".gemini", "antigravity-cli", "presence")); } catch {}
+    try { codexLocks = fs.realpathSync(path.join(home, ".codex", "thread-writer-locks")); } catch {}
+    const fileMap = new Map(candidates.filter(c => c.file).map(c => [c.file, c]));
+    for (const p of pids) {
+      const fdDir = "/proc/" + p + "/fd";
+      let fds = [];
+      try { fds = fs.readdirSync(fdDir).slice(0, 128); } catch { continue; }
+      for (const n of fds) {
+        let tReal = "";
+        try { tReal = fs.realpathSync(path.join(fdDir, n)); } catch { continue; }
+        if (fileMap.has(tReal)) return fileMap.get(tReal);
+        const base = path.basename(tReal);
+        if (kind === "agy" && presRoot && base.endsWith(".lock") && path.dirname(tReal) === presRoot) {
+          const hit = findCand(base.slice(0, -5));
+          if (hit) return hit;
+        }
+        if (kind === "codex" && codexLocks && base.endsWith(".lock") && path.dirname(tReal) === codexLocks) {
+          const hit = findCand(base.slice(0, -5));
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+let chosen = null;
+let boundBy = "";
+
+if (pinnedId) {
+  chosen = findCand(pinnedId);
+  if (chosen) {
+    boundBy = "user";
+  } else {
+    process.stdout.write(JSON.stringify({ ok: false, reason: candidates.length ? "ambiguous" : "none", turns: [], candidates: summary }));
+    process.exit(0);
+  }
+}
+
+if (!chosen && argvHint) {
+  chosen = findCand(argvHint);
+  if (chosen) boundBy = "argv";
+}
+
+if (!chosen && fgPid > 0) {
+  chosen = resolveByPid(fgPid);
+  if (chosen) boundBy = "pid";
+}
+
+if (!chosen) {
+  if (candidates.length === 0) {
+    process.stdout.write(JSON.stringify({ ok: false, reason: "none", turns: [], candidates: [] }));
+    process.exit(0);
+  }
+  if (candidates.length === 1 && peerCount <= 1 && (termCreated <= 0 || candidates[0].mtimeMs + 5000 >= termCreated)) {
+    chosen = candidates[0];
+    boundBy = "unique";
+  } else {
+    process.stdout.write(JSON.stringify({ ok: false, reason: "ambiguous", turns: [], candidates: summary }));
+    process.exit(0);
+  }
+}
+
+const turns = kind === "agy"
+  ? parseAgy(chosen.file)
+  : kind === "codex"
+  ? parseCodex(chosen.file)
+  : kind === "claude"
+  ? parseClaude(chosen.file)
+  : parsePi(chosen.file);
+
+process.stdout.write(JSON.stringify({
+  ok: true,
+  agent: kind,
+  sessionId: chosen.id,
+  sessionLabel: chosen.label,
+  boundBy,
+  turns,
+  candidates: summary,
+}));
 `;
 
 export function splitMarkdown(md, truncatedNotice = "") {
@@ -772,6 +1230,12 @@ export default class FolioReader extends View {
     this.activePaneIdentity = "";
     this.lastTargetKey = "";
     this.pendingReactiveKey = "";
+    this.currentBindSlot = "";
+    this.sessionId = "";
+    this.boundBy = "";
+    this.sessionCandidates = [];
+    this.pickingSession = false;
+    this.pinnedSessions = this.loadPinnedSessions();
     this.handle = cx.focus_handle();
 
     if (checking()) return;
@@ -785,6 +1249,35 @@ export default class FolioReader extends View {
   async close() {
     this.closed = true;
     this.reqSeq += 1;
+  }
+
+  loadPinnedSessions() {
+    const map = new Map();
+    try {
+      const raw = localStorage.getItem("folio.pinnedSessions");
+      if (raw) {
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === "object") {
+          for (const [k, v] of Object.entries(obj)) {
+            if (typeof v === "string" && SAFE_SESSION_ID_RE.test(v)) map.set(k, v);
+          }
+        }
+      }
+    } catch {}
+    return map;
+  }
+
+  savePinnedSession(slotKey, sessionId) {
+    if (!slotKey || !SAFE_SESSION_ID_RE.test(sessionId)) return;
+    if (this.pinnedSessions.has(slotKey)) this.pinnedSessions.delete(slotKey);
+    this.pinnedSessions.set(slotKey, sessionId);
+    while (this.pinnedSessions.size > 32) {
+      const oldest = this.pinnedSessions.keys().next().value;
+      this.pinnedSessions.delete(oldest);
+    }
+    try {
+      localStorage.setItem("folio.pinnedSessions", JSON.stringify(Object.fromEntries(this.pinnedSessions)));
+    } catch {}
   }
 
   L() {
@@ -805,6 +1298,7 @@ export default class FolioReader extends View {
     const allPanes = panes();
     const allSpaces = spaces();
     const allAgents = agents();
+    const allTerms = terminals();
     const activeSpace = allSpaces.find((s) => s.active);
     let targetPane = null;
 
@@ -827,15 +1321,42 @@ export default class FolioReader extends View {
     const machineFromTerm = terminal && terminal.includes("/") ? terminal.split("/")[0] : null;
     const machine = machineFromTerm ?? activeSpace?.machine ?? null;
     const agentObj = terminal ? allAgents.find((a) => a.address === terminal) : null;
+    const termObj = terminal ? allTerms.find((x) => x.address === terminal) : null;
     const agentKind = normalizeAgentKind(
-      targetPane?.app ?? agentObj?.app,
-      targetPane?.program?.key ?? agentObj?.program?.key
+      targetPane?.app ?? agentObj?.app ?? termObj?.agent,
+      targetPane?.program?.key ?? agentObj?.program?.key ?? termObj?.program?.key
     );
-    const cwd = targetPane?.cwd || f?.cwd || "";
-    const title = agentObj?.title || targetPane?.title || "";
+    const cwd = targetPane?.cwd || termObj?.cwd || f?.cwd || "";
     const status = targetPane?.status || agentObj?.status || "";
-    const seq = agentObj?.seq ?? 0;
-    return { terminal, machine, agentKind, cwd, title, status, seq };
+    const seq = agentObj?.seq ?? termObj?.turn ?? 0;
+
+    // Count concurrent live terminals of the same agent kind in the exact same folder on this machine
+    let peerCount = 1;
+    const normTargetCwd = normPathKey(cwd);
+    if (agentKind && normTargetCwd) {
+      const peerAddresses = new Set();
+      for (const p of allPanes) {
+        if (!p.terminal) continue;
+        const pm = p.terminal.includes("/") ? p.terminal.split("/")[0] : null;
+        if (pm !== machine) continue;
+        const pk = normalizeAgentKind(p.app, p.program?.key);
+        if (pk === agentKind && normPathKey(p.cwd) === normTargetCwd) {
+          peerAddresses.add(p.terminal);
+        }
+      }
+      for (const tm of allTerms) {
+        if (!tm?.address || tm.state === "finished") continue;
+        const tmMach = tm.address.includes("/") ? tm.address.split("/")[0] : null;
+        if (tmMach !== machine) continue;
+        const tk = normalizeAgentKind(tm.agent, tm.program?.key);
+        if (tk === agentKind && normPathKey(tm.cwd) === normTargetCwd) {
+          peerAddresses.add(tm.address);
+        }
+      }
+      if (peerAddresses.size > 1) peerCount = peerAddresses.size;
+    }
+
+    return { terminal, machine, agentKind, cwd, status, seq, peerCount };
   }
 
   isMachineUnavailable(machineName) {
@@ -844,15 +1365,53 @@ export default class FolioReader extends View {
     return Boolean(m && m.layout === "unavailable");
   }
 
-  async runExtractor(target) {
-    // Defense-in-depth: strictly enforce allowlisted agent identifier AND `--` option terminator
+  async inspectTerminalProcess(terminalAddr) {
+    if (!terminalAddr) return { fgPid: 0, termCreatedMs: 0, argvHint: "", fgCwd: "" };
+    try {
+      const r = await hc(["get", "--json", terminalAddr]);
+      if (r?.code === 0 && r.stdout) {
+        const info = JSON.parse(r.stdout);
+        const fgPid = Number(info?.foreground?.pid || info?.pid || 0);
+        const termCreatedMs = Number(info?.created_ms || 0);
+        const fgArgv = Array.isArray(info?.foreground?.argv)
+          ? info.foreground.argv
+          : Array.isArray(info?.argv)
+          ? info.argv
+          : [];
+        const argvHint = extractArgvSessionHint(fgArgv);
+        const fgCwd = String(info?.foreground?.cwd || info?.cwd || "");
+        return {
+          fgPid: Number.isFinite(fgPid) && fgPid > 0 ? Math.trunc(fgPid) : 0,
+          termCreatedMs: Number.isFinite(termCreatedMs) && termCreatedMs > 0 ? Math.trunc(termCreatedMs) : 0,
+          argvHint,
+          fgCwd,
+        };
+      }
+    } catch {}
+    return { fgPid: 0, termCreatedMs: 0, argvHint: "", fgCwd: "" };
+  }
+
+  async runExtractor(target, procInfo, pinnedId) {
     const kind = target.agentKind;
-    if (!kind || !/^(agy|claude|codex|pi|omp)$/.test(kind) || !target.cwd) {
-      return { ok: false, turns: [] };
+    const effectiveCwd = procInfo.fgCwd || target.cwd;
+    if (!kind || !/^(agy|claude|codex|pi|omp)$/.test(kind) || !effectiveCwd) {
+      return { ok: false, reason: "invalid", turns: [], candidates: [] };
     }
+    const safePin = pinnedId && SAFE_SESSION_ID_RE.test(pinnedId) ? pinnedId : "";
+    const safeHint = procInfo.argvHint && SAFE_SESSION_ID_RE.test(procInfo.argvHint) ? procInfo.argvHint : "";
+    const posArgs = [
+      kind,
+      effectiveCwd,
+      String(procInfo.fgPid || 0),
+      String(procInfo.termCreatedMs || 0),
+      safeHint,
+      safePin,
+      String(target.peerCount || 1),
+    ];
+
     const opts = target.machine ? { on: target.machine, timeout: 8000 } : { timeout: 8000 };
-    const pyArgs = ["-c", PY_EXTRACTOR, "--", kind, target.cwd, target.title];
-    const nodeArgs = ["--no-warnings", "-e", NODE_EXTRACTOR, "--", kind, target.cwd, target.title];
+    const pyArgs = ["-c", PY_EXTRACTOR, "--", ...posArgs];
+    const nodeArgs = ["--no-warnings", "-e", NODE_EXTRACTOR, "--", ...posArgs];
 
     const runners = target.machine
       ? [
@@ -867,7 +1426,7 @@ export default class FolioReader extends View {
         ];
 
     for (const [cmd, args] of runners) {
-      if (this.closed) return { ok: false, turns: [] };
+      if (this.closed) return { ok: false, reason: "closed", turns: [], candidates: [] };
       try {
         const res = await exec(cmd, args, opts);
         const out = (res?.stdout || "").trim();
@@ -876,16 +1435,20 @@ export default class FolioReader extends View {
         }
       } catch {}
     }
-    return { ok: false, turns: [] };
+    return { ok: false, reason: "none", turns: [], candidates: [] };
   }
 
-  clearStaleTurnsIfTerminalChanged(target) {
-    const paneIdentity = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${target.cwd}`;
+  clearStaleStateOnPaneSwitch(paneIdentity) {
     if (this.activePaneIdentity && this.activePaneIdentity !== paneIdentity) {
       this.turns = [];
       this.turnIdx = 0;
       this.copiedKey = null;
       this.error = null;
+      this.sessionId = "";
+      this.boundBy = "";
+      this.sessionCandidates = [];
+      this.pickingSession = false;
+      this.currentBindSlot = "";
     }
     this.activePaneIdentity = paneIdentity;
   }
@@ -894,7 +1457,8 @@ export default class FolioReader extends View {
     if (checking() || this.closed) return;
     const L = this.L();
     const target = this.resolveTarget();
-    const nextKey = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${target.cwd}|${target.status}|${target.seq}`;
+    const paneIdentity = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
+    const nextKey = `${paneIdentity}|${target.status}|${target.seq}|${target.peerCount}`;
     this.lastTargetKey = nextKey;
     this.pendingReactiveKey = nextKey;
 
@@ -903,15 +1467,19 @@ export default class FolioReader extends View {
     if (this.mode === "clipboard") {
       this.loading = false;
       this.copiedKey = null;
-      const clip = sanitizeText(cx.read_from_clipboard() ?? "");
+      this.pickingSession = false;
+      this.sessionId = "";
+      this.sessionCandidates = [];
+      const clamped = clampRawInput(cx.read_from_clipboard() ?? "");
       this.sourceLabel = L.clipSource;
-      this.error = clip.trim() ? null : L.clipEmpty;
-      this.turns = clip.trim()
+      this.error = clamped.text.trim() ? null : L.clipEmpty;
+      this.turns = clamped.text.trim()
         ? [
             {
               time: "Clipboard",
-              text: clip,
-              rawCodeOnly: !/(`{3,}|~{3,})/.test(clip),
+              text: clamped.text,
+              rawCodeOnly: !/(`{3,}|~{3,})/.test(clamped.text),
+              rawTruncated: clamped.truncated,
             },
           ]
         : [];
@@ -921,12 +1489,14 @@ export default class FolioReader extends View {
       return;
     }
 
-    // Immediately clear previous terminal's replies so stale data is never visible or copyable while refreshing
-    this.clearStaleTurnsIfTerminalChanged(target);
+    // Synchronously drop previous pane's turns so stale content is never visible or copyable while refreshing
+    this.clearStaleStateOnPaneSwitch(paneIdentity);
 
     if (this.isMachineUnavailable(target.machine)) {
       this.loading = false;
       this.turns = [];
+      this.sessionId = "";
+      this.sessionCandidates = [];
       this.sourceLabel = target.machine;
       this.error = L.offline(target.machine);
       this.rev += 1;
@@ -937,6 +1507,8 @@ export default class FolioReader extends View {
     if (this.mode !== "terminal" && !target.agentKind) {
       this.loading = false;
       this.turns = [];
+      this.sessionId = "";
+      this.sessionCandidates = [];
       this.sourceLabel = `${target.machine ?? L.localWin}`;
       this.error = L.notAgent;
       this.rev += 1;
@@ -954,29 +1526,67 @@ export default class FolioReader extends View {
           if (!target.terminal) throw new Error(L2.noTerm);
           const r = await hc(["read", "--lines", "90", target.terminal]);
           if (this.closed || myReq !== this.reqSeq) return;
-          const txt = cleanTerminalText(r?.stdout || "");
-          this.turns = txt ? [{ time: "Terminal", text: txt, rawCodeOnly: true }] : [];
+          const clamped = clampRawInput(cleanTerminalText(r?.stdout || ""));
+          this.turns = clamped.text
+            ? [{ time: "Terminal", text: clamped.text, rawCodeOnly: true, rawTruncated: clamped.truncated }]
+            : [];
           this.turnIdx = 0;
+          this.sessionId = "";
+          this.sessionCandidates = [];
+          this.pickingSession = false;
           this.sourceLabel = `${target.machine ?? L2.localWin} · ${target.terminal} ${L2.termClean}`;
-          this.error = txt ? null : L2.empty;
+          this.error = clamped.text ? null : L2.empty;
         } else {
-          const parsed = await this.runExtractor(target);
+          const procInfo = await this.inspectTerminalProcess(target.terminal);
           if (this.closed || myReq !== this.reqSeq) return;
-          if (parsed && parsed.ok && Array.isArray(parsed.turns) && parsed.turns.length > 0) {
-            this.turns = parsed.turns.slice().reverse();
+          const effectiveCwd = procInfo.fgCwd || target.cwd;
+          const bindSlot = `${target.machine ?? "local"}|${target.terminal ?? ""}|${procInfo.fgPid || procInfo.termCreatedMs || 0}|${target.agentKind}|${normPathKey(effectiveCwd)}`;
+          if (this.currentBindSlot && this.currentBindSlot !== bindSlot) {
+            // Foreground PID inside the same terminal changed (e.g. user exited and started a fresh session)
+            this.turns = [];
+            this.turnIdx = 0;
+            this.sessionId = "";
+            this.boundBy = "";
+            this.pickingSession = false;
+          }
+          this.currentBindSlot = bindSlot;
+          const pinnedId = this.pinnedSessions.get(bindSlot) || "";
+
+          const parsed = await this.runExtractor(target, procInfo, pinnedId);
+          if (this.closed || myReq !== this.reqSeq) return;
+
+          this.sessionCandidates = Array.isArray(parsed?.candidates) ? parsed.candidates : [];
+          this.sourceLabel = `${target.machine ?? L2.localWin} · ${String(parsed?.agent || target.agentKind).toUpperCase()}`;
+
+          if (parsed?.ok) {
+            this.sessionId = String(parsed.sessionId || "");
+            this.boundBy = String(parsed.boundBy || "");
+            this.pickingSession = false;
+            const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
+            this.turns = rawTurns.slice().reverse();
             if (manual) this.turnIdx = 0;
             else if (this.turnIdx >= this.turns.length) this.turnIdx = 0;
-            this.sourceLabel = `${target.machine ?? L2.localWin} · ${String(parsed.agent || target.agentKind).toUpperCase()}`;
+            this.error = this.turns.length > 0 ? null : L2.sessionBoundEmpty(this.shortSessionId(this.sessionId));
+          } else if (parsed?.reason === "ambiguous" && this.sessionCandidates.length > 0) {
+            this.turns = [];
+            this.turnIdx = 0;
+            this.sessionId = "";
+            this.boundBy = "";
+            this.pickingSession = true;
             this.error = null;
           } else {
             this.turns = [];
-            this.sourceLabel = `${target.machine ?? L2.localWin} · ${target.agentKind.toUpperCase()}`;
+            this.turnIdx = 0;
+            this.sessionId = "";
+            this.boundBy = "";
+            this.pickingSession = false;
             this.error = L2.noCwdMatch(target.agentKind);
           }
         }
       } catch (e) {
         if (this.closed || myReq !== this.reqSeq) return;
         this.turns = [];
+        this.sessionId = "";
         this.error = this.L().readErr(String(e?.message || e));
       } finally {
         if (!this.closed && myReq === this.reqSeq) {
@@ -986,6 +1596,22 @@ export default class FolioReader extends View {
         }
       }
     });
+  }
+
+  shortSessionId(sid) {
+    if (!sid) return "";
+    const parts = sid.split("_");
+    const tail = parts[parts.length - 1] || sid;
+    return tail.slice(0, 8);
+  }
+
+  bindCandidateSession(cx, candId) {
+    if (!this.currentBindSlot || !SAFE_SESSION_ID_RE.test(candId)) return;
+    this.savePinnedSession(this.currentBindSlot, candId);
+    this.pickingSession = false;
+    this.turns = [];
+    this.turnIdx = 0;
+    this.refresh(cx, true);
   }
 
   copyText(cx, key, text) {
@@ -1018,125 +1644,274 @@ export default class FolioReader extends View {
       .child(label);
   }
 
-  // Pure plain-text WYSIWYG code card: renders the exact literal lines that Copy puts on the clipboard (zero Markdown fence parsing)
-  renderCodeCard(t, seg, turnKey, monoFont) {
+  renderSessionPicker(t, agentLabel) {
     const L = this.L();
-    const keyMain = `${turnKey}-code-${seg.index}`;
-    const keyOneLine = `${turnKey}-oneline-${seg.index}`;
-    const copied = this.copiedKey === keyMain;
-    const copiedOne = this.copiedKey === keyOneLine;
-    const cleanCode = sanitizeText(seg.code).replace(/\s+$/, "");
-    const codeLines = cleanCode ? cleanCode.split("\n") : [""];
-    const lineCount = cleanCode ? codeLines.length : 0;
-    const hasContinuation = /\\\s*\n|`\s*\n/.test(cleanCode);
-    const doneTint = withAlpha(t.done, "28", t.selected);
-
     return v_flex()
-      .id(`card-${keyMain}`)
+      .id("folio-session-picker")
       .w_full()
+      .p(14)
+      .gap(10)
       .rounded(8)
       .border(1)
-      .border_color(copied ? t.done : t.border)
-      .bg(t.background)
-      .overflow_hidden()
+      .border_color(t.accent)
+      .bg(t.surface ?? t.chrome)
       .child(
         h_flex()
-          .h(32)
-          .px(10)
           .items_center()
           .justify_between()
-          .bg(t.surface ?? t.chrome)
-          .border_b(1)
-          .border_color(t.border)
           .child(
-            h_flex()
-              .gap(8)
-              .items_center()
-              .child(
-                div()
-                  .px(5)
-                  .py(1)
-                  .rounded(4)
-                  .bg(t.hover)
-                  .text_size(11)
-                  .text_color(t.accent)
-                  .font_semibold()
-                  .child(`#${seg.index}`)
-              )
-              .child(
-                div()
-                  .text_size(11.5)
-                  .font_semibold()
-                  .text_color(t.muted)
-                  .child((seg.lang || "code").toUpperCase())
-              )
-              .child(div().text_size(11).text_color(t.dim).child(L.lines(lineCount)))
+            div()
+              .text_size(12.5)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(L.ambiguousTitle(agentLabel || "Agent"))
           )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .when(hasContinuation, (el) =>
-                el.child(
+          .when(Boolean(this.sessionId), (el) =>
+            el.child(
+              this.pill(t, "btn-cancel-pick", L.cancelPick, false, (_e, cx) => {
+                this.pickingSession = false;
+                cx.notify();
+              })
+            )
+          )
+      )
+      .children(
+        this.sessionCandidates.map((cand, i) => {
+          const active = this.sessionId === cand.id;
+          const shortId = this.shortSessionId(cand.id);
+          return h_flex()
+            .id(`cand-row-${i}`)
+            .w_full()
+            .px(10)
+            .py(7)
+            .gap(10)
+            .rounded(6)
+            .border(1)
+            .border_color(active ? t.accent : t.border)
+            .bg(active ? t.selected : t.background)
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.bindCandidateSession(cx, cand.id))
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  div()
+                    .px(6)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.hover)
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child(`#${shortId}`)
+                )
+                .child(
+                  div()
+                    .text_size(12.5)
+                    .text_color(t.foreground)
+                    .child(String(cand.label || cand.id))
+                )
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .child(String(cand.updated || ""))
+            );
+        })
+      );
+  }
+
+  // Bounded pure plain-text WYSIWYG code card:
+  // - Never creates more than `lineLimit` GPUI elements or renders >4,000 chars per line
+  // - Primary Copy button ALWAYS copies the exact displayed string (`shownCode`)
+  // - If truncated by UI safety caps, shows an explicit warning banner and a separate `Copy all` button
+  renderCodeCard(t, seg, turnKey, monoFont, lineLimit) {
+    const L = this.L();
+    const keyMain = `${turnKey}-code-${seg.index}`;
+    const keyFull = `${turnKey}-full-${seg.index}`;
+    const keyOneLine = `${turnKey}-oneline-${seg.index}`;
+    const copied = this.copiedKey === keyMain;
+    const copiedFull = this.copiedKey === keyFull;
+    const copiedOne = this.copiedKey === keyOneLine;
+
+    const cleanCode = sanitizeText(seg.code).replace(/\s+$/, "");
+    const allLines = cleanCode ? cleanCode.split("\n") : [""];
+    const totalLines = cleanCode ? allLines.length : 0;
+    const capLines = Math.max(1, Math.min(MAX_CODE_CARD_LINES, lineLimit));
+
+    let lineCharClipped = false;
+    const shownLines = allLines.slice(0, capLines).map((line) => {
+      if (line.length > MAX_CODE_LINE_CHARS) {
+        lineCharClipped = true;
+        return line.slice(0, MAX_CODE_LINE_CHARS);
+      }
+      return line;
+    });
+    const shownCode = cleanCode ? shownLines.join("\n") : "";
+    const isCardTruncated = allLines.length > shownLines.length || lineCharClipped || Boolean(seg.rawTruncated);
+
+    const hasContinuation = !isCardTruncated && /\\\s*\n|`\s*\n/.test(shownCode);
+    const doneTint = withAlpha(t.done, "28", t.selected);
+
+    return {
+      usedLines: shownLines.length,
+      shownCode,
+      element: v_flex()
+        .id(`card-${keyMain}`)
+        .w_full()
+        .rounded(8)
+        .border(1)
+        .border_color(copied || copiedFull ? t.done : t.border)
+        .bg(t.background)
+        .overflow_hidden()
+        .child(
+          h_flex()
+            .h(32)
+            .px(10)
+            .items_center()
+            .justify_between()
+            .bg(t.surface ?? t.chrome)
+            .border_b(1)
+            .border_color(t.border)
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.hover)
+                    .text_size(11)
+                    .text_color(t.accent)
+                    .font_semibold()
+                    .child(`#${seg.index}`)
+                )
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(t.muted)
+                    .child((seg.lang || "code").toUpperCase())
+                )
+                .child(div().text_size(11).text_color(t.dim).child(L.lines(totalLines)))
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .when(hasContinuation, (el) =>
+                  el.child(
+                    h_flex()
+                      .id(`btn-one-${keyMain}`)
+                      .h(23)
+                      .px(8)
+                      .rounded(5)
+                      .items_center()
+                      .cursor_pointer()
+                      .text_size(11.5)
+                      .bg(copiedOne ? doneTint : t.hover)
+                      .text_color(copiedOne ? t.done : t.muted)
+                      .hover((s) => s.bg(t.selected).text_color(t.foreground))
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click((_e, cx) => {
+                        const one = shownCode.replace(/\s*[\\`]\s*\n\s*/g, " ").trim();
+                        this.copyText(cx, keyOneLine, one);
+                      })
+                      .child(copiedOne ? L.copiedOne : L.copyOne)
+                  )
+                )
+                .when(isCardTruncated && shownCode !== cleanCode, (el) =>
+                  el.child(
+                    h_flex()
+                      .id(`btn-full-${keyMain}`)
+                      .h(23)
+                      .px(8)
+                      .rounded(5)
+                      .items_center()
+                      .cursor_pointer()
+                      .text_size(11.5)
+                      .bg(copiedFull ? doneTint : t.hover)
+                      .text_color(copiedFull ? t.done : t.muted)
+                      .hover((s) => s.bg(t.selected).text_color(t.foreground))
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click((_e, cx) => this.copyText(cx, keyFull, cleanCode))
+                      .child(copiedFull ? L.copiedFull : L.copyFull(totalLines))
+                  )
+                )
+                .child(
                   h_flex()
-                    .id(`btn-one-${keyMain}`)
+                    .id(`btn-copy-${keyMain}`)
                     .h(23)
-                    .px(8)
+                    .px(10)
                     .rounded(5)
                     .items_center()
                     .cursor_pointer()
-                    .text_size(11.5)
-                    .bg(copiedOne ? doneTint : t.hover)
-                    .text_color(copiedOne ? t.done : t.muted)
-                    .hover((s) => s.bg(t.selected).text_color(t.foreground))
+                    .text_size(12)
+                    .font_medium()
+                    .bg(copied ? doneTint : t.hover)
+                    .border(1)
+                    .border_color(copied ? t.done : t.border)
+                    .text_color(copied ? t.done : t.foreground)
+                    .hover((s) => s.bg(t.selected))
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => {
-                      const one = cleanCode.replace(/\s*[\\`]\s*\n\s*/g, " ").trim();
-                      this.copyText(cx, keyOneLine, one);
-                    })
-                    .child(copiedOne ? L.copiedOne : L.copyOne)
+                    .on_click((_e, cx) => this.copyText(cx, keyMain, shownCode))
+                    .child(
+                      isCardTruncated
+                        ? copied
+                          ? L.copiedShown
+                          : L.copyShown
+                        : copied
+                        ? L.copied
+                        : L.copy
+                    )
                 )
-              )
-              .child(
-                h_flex()
-                  .id(`btn-copy-${keyMain}`)
-                  .h(23)
-                  .px(10)
-                  .rounded(5)
-                  .items_center()
-                  .cursor_pointer()
-                  .text_size(12)
-                  .font_medium()
-                  .bg(copied ? doneTint : t.hover)
-                  .border(1)
-                  .border_color(copied ? t.done : t.border)
-                  .text_color(copied ? t.done : t.foreground)
-                  .hover((s) => s.bg(t.selected))
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_e, cx) => this.copyText(cx, keyMain, cleanCode))
-                  .child(copied ? L.copied : L.copy)
-              )
-          )
-      )
-      .child(
-        v_flex()
-          .id(`code-body-${keyMain}`)
-          .w_full()
-          .overflow_x_scrollbar()
-          .px(14)
-          .py(10)
-          .gap(2)
-          .font_family(monoFont)
-          .text_size(12.8)
-          .text_color(t.foreground)
-          .children(
-            codeLines.map((line) =>
-              div()
-                .whitespace_nowrap()
-                .child(line.length > 0 ? line.replace(/\t/g, "    ") : " ")
             )
+        )
+        .child(
+          v_flex()
+            .id(`code-body-${keyMain}`)
+            .w_full()
+            .overflow_x_scrollbar()
+            .px(14)
+            .py(10)
+            .gap(2)
+            .font_family(monoFont)
+            .text_size(12.8)
+            .text_color(t.foreground)
+            .children(
+              shownLines.map((line) =>
+                div()
+                  .whitespace_nowrap()
+                  .child(line.length > 0 ? line.replace(/\t/g, "    ") : " ")
+              )
+            )
+        )
+        .when(isCardTruncated, (el) =>
+          el.child(
+            div()
+              .px(12)
+              .py(6)
+              .bg(t.surface ?? t.chrome)
+              .border_t(1)
+              .border_color(t.border)
+              .text_size(11)
+              .text_color(t.muted)
+              .child(
+                seg.rawTruncated && allLines.length <= shownLines.length && !lineCharClipped
+                  ? L.rawTruncBanner
+                  : L.cardTruncBanner(shownLines.length, totalLines)
+              )
           )
-      );
+        ),
+    };
   }
 
   render(cx) {
@@ -1146,17 +1921,21 @@ export default class FolioReader extends View {
     const ov = props()?.overlay;
     const isOverlay = Boolean(ov);
 
+    let liveAgentKind = "";
     if (!checking() && !this.closed && window()?.visible !== false && this.mode !== "clipboard") {
       const target = this.resolveTarget();
-      const paneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${target.cwd}`;
+      liveAgentKind = target.agentKind;
+      const paneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
       if (this.activePaneIdentity && paneId !== this.activePaneIdentity) {
-        // Terminal changed: immediately drop old turns during this render pass and trigger refresh
         this.turns = [];
         this.turnIdx = 0;
         this.copiedKey = null;
         this.error = null;
+        this.sessionId = "";
+        this.sessionCandidates = [];
+        this.pickingSession = false;
       }
-      const liveKey = `${paneId}|${target.status}|${target.seq}`;
+      const liveKey = `${paneId}|${target.status}|${target.seq}|${target.peerCount}`;
       if (this.lastTargetKey && liveKey !== this.lastTargetKey && liveKey !== this.pendingReactiveKey) {
         this.pendingReactiveKey = liveKey;
         const immediate = paneId !== this.activePaneIdentity;
@@ -1171,12 +1950,38 @@ export default class FolioReader extends View {
     const current = this.turns[this.turnIdx] ?? null;
     const segments = current
       ? current.rawCodeOnly
-        ? [{ kind: "code", index: 1, lang: "bash", code: current.text }]
+        ? [{ kind: "code", index: 1, lang: "bash", code: current.text, rawTruncated: Boolean(current.rawTruncated) }]
         : splitMarkdown(current.text, L.truncatedNotice)
       : [];
     const codeSegments = segments.filter((s) => s.kind === "code");
     const visibleSegments = this.mode === "codes" ? codeSegments : segments;
     const turnKey = `t${this.turnIdx}-r${this.rev}`;
+
+    // Pre-build bounded segment views and keep exact hotkey `shownCode` map so 1-9 copies the exact displayed code
+    let remainingLines = MAX_TOTAL_CODE_LINES;
+    const hotkeyShownCodes = new Map();
+    const renderedSegmentNodes = visibleSegments.map((seg, idx) => {
+      if (seg.kind === "code") {
+        const built = this.renderCodeCard(t, seg, turnKey, monoFont, Math.max(20, remainingLines));
+        remainingLines = Math.max(20, remainingLines - built.usedLines);
+        hotkeyShownCodes.set(seg.index, built.shownCode);
+        return built.element;
+      }
+      return div()
+        .id(`prose-${turnKey}-${idx}`)
+        .px(2)
+        .child(
+          TextView.markdown(`tv-md-${this.rev}-${turnKey}-${idx}`, seg.text)
+            .selectable(true)
+            .raw_html(false)
+        );
+    });
+
+    const canSwitchSession =
+      this.mode !== "clipboard" &&
+      this.mode !== "terminal" &&
+      Boolean(this.sessionId) &&
+      this.sessionCandidates.length > 1;
 
     return v_flex()
       .id("folio-reader-root")
@@ -1190,7 +1995,8 @@ export default class FolioReader extends View {
           if (/^[1-9]$/.test(e.key)) {
             const targetSeg = codeSegments[Number(e.key) - 1];
             if (targetSeg) {
-              this.copyText(cx2, `${turnKey}-code-${targetSeg.index}`, targetSeg.code);
+              const exactDisplayed = hotkeyShownCodes.get(targetSeg.index) ?? targetSeg.code;
+              this.copyText(cx2, `${turnKey}-code-${targetSeg.index}`, exactDisplayed);
               return;
             }
           }
@@ -1238,6 +2044,20 @@ export default class FolioReader extends View {
                   .text_color(t.muted)
                   .child(this.loading ? L.syncing : this.sourceLabel)
               )
+              .when(canSwitchSession, (el) =>
+                el.child(
+                  this.pill(
+                    t,
+                    "btn-session-switch",
+                    L.switchSession(this.shortSessionId(this.sessionId)),
+                    this.pickingSession,
+                    (_e, cx2) => {
+                      this.pickingSession = !this.pickingSession;
+                      cx2.notify();
+                    }
+                  )
+                )
+              )
           )
           .child(
             h_flex()
@@ -1252,7 +2072,7 @@ export default class FolioReader extends View {
               .child(
                 this.pill(t, "mode-codes", L.codes(codeSegments.length), this.mode === "codes", (_e, cx2) => {
                   this.mode = "codes";
-                  if (!this.turns.length) this.refresh(cx2, true);
+                  if (!this.turns.length && !this.pickingSession) this.refresh(cx2, true);
                   else cx2.notify();
                 })
               )
@@ -1329,6 +2149,9 @@ export default class FolioReader extends View {
           .px(18)
           .py(14)
           .gap(12)
+          .when(this.pickingSession && this.sessionCandidates.length > 0, (el) =>
+            el.child(this.renderSessionPicker(t, liveAgentKind))
+          )
           .when(Boolean(this.error), (el) =>
             el.child(
               div()
@@ -1340,7 +2163,7 @@ export default class FolioReader extends View {
                 .child(this.error)
             )
           )
-          .when(!this.error && visibleSegments.length === 0 && !this.loading, (el) =>
+          .when(!this.pickingSession && !this.error && renderedSegmentNodes.length === 0 && !this.loading, (el) =>
             el.child(
               div()
                 .p(12)
@@ -1349,20 +2172,7 @@ export default class FolioReader extends View {
                 .child(this.mode === "codes" ? L.noCodeInTurn : L.empty)
             )
           )
-          .children(
-            visibleSegments.map((seg, idx) =>
-              seg.kind === "code"
-                ? this.renderCodeCard(t, seg, turnKey, monoFont)
-                : div()
-                    .id(`prose-${turnKey}-${idx}`)
-                    .px(2)
-                    .child(
-                      TextView.markdown(`tv-md-${this.rev}-${turnKey}-${idx}`, seg.text)
-                        .selectable(true)
-                        .raw_html(false)
-                    )
-            )
-          )
+          .children(renderedSegmentNodes)
       )
       .child(
         h_flex()

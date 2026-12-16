@@ -99,9 +99,9 @@ Pick whichever binding feels most natural on your keyboard (note: `keys.json` is
 ## Privacy & Security
 
 - **Zero network requests**: Folio never connects to the internet or collects telemetry.
-- **Hardened CLI & strict workspace isolation**: Terminal-reported app names are mapped against a strict allowlist (`agy`, `claude`, `codex`, `pi`, `omp`) and passed after `--` to `node` / `python3`. Transcripts are strictly verified against the active pane's working directory (`cwd`) so sessions never bleed across projects, and stale turns are cleared immediately when switching terminals.
-- **WYSIWYG plain-text code cards**: Code blocks render in a pure plain-text monospace view (no secondary Markdown fence parsing), guaranteeing what you see in a card is 100% identical to what `Copy` puts on your clipboard.
-- **Safe atomic installers**: `install.ps1` and `install.sh` check a `.herdr-folio` ownership marker before overwriting an existing `mods/folio` directory (override with `-Force` / `--force`) and update `keys.json` via atomic temp-file replacement.
+- **Hardened CLI & strict session-ID isolation**: Terminal-reported app names are mapped against a strict allowlist (`agy`, `claude`, `codex`, `pi`, `omp`) and passed after `--` to `node` / `python3`. Transcript paths are verified with `realpath` directory-boundary checks and exact working-directory (`cwd`) matching, and bound to the active terminal's exact session ID (via CLI flags, process PID descriptors / session files, or an in-app Session Picker when multiple sessions share a directory—never guessing or bleeding across sessions).
+- **Bounded WYSIWYG plain-text code cards**: Code blocks render in a pure plain-text monospace view (capped at 80,000 chars and 400 preview lines/card so huge clipboard or log pastes never freeze GPUI), guaranteeing the primary `Copy` button always matches the exact displayed text.
+- **Safe permission-preserving installers**: `install.ps1` and `install.sh` check a `.herdr-folio` ownership marker before overwriting `mods/folio` (override with `-Force` / `--force`) and update `keys.json` via atomic temp-file replacement while preserving existing file permissions (e.g. `0600`) and ACLs.
 
 ## Uninstall
 
