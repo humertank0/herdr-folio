@@ -300,27 +300,33 @@ const PI_VALUE_FLAGS = new Set([
 function parseCodexSessionArgs(agentArgs, cleanToken) {
   let state = "top";
   let sawLast = false;
+  let resumePositionalCount = 0;
+  let firstResumePositional = "";
+  let afterDoubleDash = false;
+
   for (let i = 0; i < agentArgs.length; i++) {
     const a = String(agentArgs[i] ?? "").trim();
     if (!a) continue;
-    if (a === "--") {
-      if (state !== "resume" || sawLast) return "";
-      for (let j = i + 1; j < agentArgs.length; j++) {
-        const nextTok = String(agentArgs[j] ?? "").trim();
-        if (nextTok) return cleanToken(nextTok, false);
-      }
-      return "";
-    }
-    if (a === "--last") {
-      if (state === "resume") sawLast = true;
+
+    if (!afterDoubleDash && a === "--") {
+      if (state !== "resume") return "";
+      afterDoubleDash = true;
       continue;
     }
-    if (a.startsWith("-")) {
-      if (!a.includes("=") && CODEX_VALUE_FLAGS.has(a)) {
-        i += 1;
+
+    if (!afterDoubleDash) {
+      if (a === "--last" || a === "--last=true") {
+        if (state === "resume") sawLast = true;
+        continue;
       }
-      continue;
+      if (a.startsWith("-")) {
+        if (!a.includes("=") && CODEX_VALUE_FLAGS.has(a)) {
+          i += 1;
+        }
+        continue;
+      }
     }
+
     if (state === "top") {
       if (a === "resume") {
         state = "resume";
@@ -340,11 +346,15 @@ function parseCodexSessionArgs(agentArgs, cleanToken) {
       return "";
     }
     if (state === "resume") {
-      if (sawLast) return "";
-      return cleanToken(a, false);
+      resumePositionalCount += 1;
+      if (resumePositionalCount === 1) {
+        firstResumePositional = a;
+      }
     }
   }
-  return "";
+
+  if (state !== "resume" || sawLast || !firstResumePositional) return "";
+  return cleanToken(firstResumePositional, false);
 }
 
 function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
@@ -365,30 +375,32 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         forked = true;
         continue;
       }
+      if (a === "-c" || a === "--continue") {
+        resumeId = "";
+        continue;
+      }
       const eq = a.indexOf("=");
       if (eq > 0) {
         const f = a.slice(0, eq);
         const val = a.slice(eq + 1);
         if (f === "--session-id") {
-          const hit = cleanToken(val, false);
-          if (hit) explicitSessionId = hit;
+          explicitSessionId = cleanToken(val, false);
         } else if (f === "--resume" || f === "-r") {
-          const hit = cleanToken(val, false);
-          if (hit) resumeId = hit;
+          resumeId = cleanToken(val, false);
         }
         continue;
       }
       if (a === "--session-id" && i + 1 < agentArgs.length) {
-        const hit = cleanToken(agentArgs[++i], false);
-        if (hit) explicitSessionId = hit;
+        explicitSessionId = cleanToken(agentArgs[++i], false);
         continue;
       }
-      if ((a === "--resume" || a === "-r") && i + 1 < agentArgs.length) {
-        const nextTok = String(agentArgs[i + 1] ?? "").trim();
+      if (a === "--resume" || a === "-r") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
         if (nextTok && !nextTok.startsWith("-")) {
           i += 1;
-          const hit = cleanToken(nextTok, false);
-          if (hit) resumeId = hit;
+          resumeId = cleanToken(nextTok, false);
+        } else {
+          resumeId = "";
         }
         continue;
       }
@@ -398,7 +410,7 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
       }
       if (!seenPositional) {
         seenPositional = true;
-        if (!explicitSessionId && !resumeId && CLAUDE_NON_SESSION_SUBCOMMANDS.has(a)) {
+        if (CLAUDE_NON_SESSION_SUBCOMMANDS.has(a)) {
           return "";
         }
       }
@@ -409,23 +421,26 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
   }
 
   if (kind === "agy") {
+    let convId = "";
     let seenPositional = false;
     for (let i = 0; i < agentArgs.length; i++) {
       const a = String(agentArgs[i] ?? "").trim();
       if (!a) continue;
       if (a === "--") break;
+      if (a === "-c" || a === "--continue" || a === "-continue") {
+        convId = "";
+        continue;
+      }
       const eq = a.indexOf("=");
       if (eq > 0) {
         const f = a.slice(0, eq);
         if (AGY_SESSION_FLAGS.has(f)) {
-          const hit = cleanToken(a.slice(eq + 1), false);
-          if (hit) return hit;
+          convId = cleanToken(a.slice(eq + 1), false);
         }
         continue;
       }
       if (AGY_SESSION_FLAGS.has(a) && i + 1 < agentArgs.length) {
-        const hit = cleanToken(agentArgs[++i], false);
-        if (hit) return hit;
+        convId = cleanToken(agentArgs[++i], false);
         continue;
       }
       if (a.startsWith("-")) {
@@ -437,34 +452,43 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         if (AGY_NON_SESSION_SUBCOMMANDS.has(a)) return "";
       }
     }
-    return "";
+    return convId;
   }
 
   if (kind === "omp") {
+    let sessionHint = "";
+    let noSession = false;
     for (let i = 0; i < agentArgs.length; i++) {
       const a = String(agentArgs[i] ?? "").trim();
       if (!a) continue;
       if (a === "--") break;
+      if (a === "--no-session") {
+        noSession = true;
+        continue;
+      }
+      if (a === "-c" || a === "--continue") {
+        sessionHint = "";
+        continue;
+      }
       const eq = a.indexOf("=");
       if (eq > 0) {
         const f = a.slice(0, eq);
         if (f === "--resume" || f === "-r" || f === "--restore" || f === "--session" || f === "--session-id") {
-          const hit = cleanToken(a.slice(eq + 1), f !== "--session-id");
-          if (hit) return hit;
+          sessionHint = cleanToken(a.slice(eq + 1), f !== "--session-id");
         }
         continue;
       }
       if ((a === "--restore" || a === "--session" || a === "--session-id") && i + 1 < agentArgs.length) {
-        const hit = cleanToken(agentArgs[++i], a !== "--session-id");
-        if (hit) return hit;
+        sessionHint = cleanToken(agentArgs[++i], a !== "--session-id");
         continue;
       }
-      if ((a === "--resume" || a === "-r") && i + 1 < agentArgs.length) {
-        const nextTok = String(agentArgs[i + 1] ?? "").trim();
+      if (a === "--resume" || a === "-r") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
         if (nextTok && !nextTok.startsWith("-")) {
           i += 1;
-          const hit = cleanToken(nextTok, true);
-          if (hit) return hit;
+          sessionHint = cleanToken(nextTok, true);
+        } else {
+          sessionHint = "";
         }
         continue;
       }
@@ -472,26 +496,45 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         i += 1;
       }
     }
-    return "";
+    return noSession ? "" : sessionHint;
   }
 
   if (kind === "pi") {
+    let sessionId = "";
+    let sessionFile = "";
+    let noSession = false;
+    let hasFork = false;
     for (let i = 0; i < agentArgs.length; i++) {
       const a = String(agentArgs[i] ?? "").trim();
       if (!a) continue;
       if (a === "--") break;
+      if (a === "--no-session") {
+        noSession = true;
+        continue;
+      }
       const eq = a.indexOf("=");
       if (eq > 0) {
         const f = a.slice(0, eq);
-        if (f === "--session" || f === "--session-id" || f === "--resume") {
-          const hit = cleanToken(a.slice(eq + 1), f !== "--session-id");
-          if (hit) return hit;
+        if (f === "--session-id") {
+          sessionId = cleanToken(a.slice(eq + 1), false);
+        } else if (f === "--session" || f === "--resume") {
+          sessionFile = cleanToken(a.slice(eq + 1), true);
+        } else if (f === "--fork") {
+          hasFork = true;
         }
         continue;
       }
-      if ((a === "--session" || a === "--session-id") && i + 1 < agentArgs.length) {
-        const hit = cleanToken(agentArgs[++i], a === "--session");
-        if (hit) return hit;
+      if (a === "--session-id" && i + 1 < agentArgs.length) {
+        sessionId = cleanToken(agentArgs[++i], false);
+        continue;
+      }
+      if (a === "--session" && i + 1 < agentArgs.length) {
+        sessionFile = cleanToken(agentArgs[++i], true);
+        continue;
+      }
+      if (a === "--fork") {
+        hasFork = true;
+        if (i + 1 < agentArgs.length) i += 1;
         continue;
       }
       if (a === "--print" || a === "-p") {
@@ -505,7 +548,10 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         i += 1;
       }
     }
-    return "";
+    if (noSession) return "";
+    if (sessionId) return sessionId;
+    if (hasFork) return "";
+    return sessionFile;
   }
 
   return "";
@@ -557,6 +603,7 @@ export function extractArgvSessionHint(argv, fgName = "") {
   ]);
   const genericValueFlags = new Set(["-m", "--model", "-p", "--profile", "-c", "--config", "-C", "--cd", "-n", "--name"]);
   const tail = arg0Raw.startsWith("-") ? argv : argv.slice(1);
+  let genericHit = "";
   for (let i = 0; i < tail.length; i++) {
     const a = String(tail[i] ?? "").trim();
     if (!a) continue;
@@ -565,21 +612,19 @@ export function extractArgvSessionHint(argv, fgName = "") {
     if (eq > 0) {
       const f = a.slice(0, eq);
       if (genericFlags.has(f)) {
-        const hit = cleanToken(a.slice(eq + 1), f === "--restore" || f === "--session");
-        if (hit) return hit;
+        genericHit = cleanToken(a.slice(eq + 1), f === "--restore" || f === "--session");
       }
       continue;
     }
     if (genericFlags.has(a) && i + 1 < tail.length) {
-      const hit = cleanToken(tail[++i], a === "--restore" || a === "--session");
-      if (hit) return hit;
+      genericHit = cleanToken(tail[++i], a === "--restore" || a === "--session");
       continue;
     }
     if (a.startsWith("-") && genericValueFlags.has(a)) {
       i += 1;
     }
   }
-  return "";
+  return genericHit;
 }
 
 const I18N = {
@@ -2533,14 +2578,14 @@ function isInstalledCliShimDir(dirPath) {
   if (!dirPath) return false;
   if (/(?:^|\/)node_modules\/\.bin$/.test(dirPath)) return true;
   if (
-    /^\/(?:usr\/local\/s?bin|usr\/s?bin|s?bin|opt\/homebrew\/s?bin|opt\/local\/s?bin|snap\/bin|home\/linuxbrew\/\.linuxbrew\/s?bin|run\/current-system\/sw\/bin|nix\/store\/[^/]+\/bin|(?:opt\/homebrew|usr\/local|home\/linuxbrew\/\.linuxbrew)\/cellar\/(?:codex|claude(?:-code)?|antigravity(?:-cli)?|pi(?:-coding-agent)?|omp|oh-my-pi)\/[^/]+\/bin|applications\/(?:antigravity|claude|codex)\.app\/contents\/(?:macos|bin|resources\/app\/bin))$/.test(
+    /^\/(?:usr\/local\/s?bin|usr\/s?bin|s?bin|opt\/homebrew\/s?bin|opt\/local\/s?bin|snap\/bin|home\/linuxbrew\/\.linuxbrew\/s?bin|run\/current-system\/sw\/bin|nix\/store\/[^/]+\/bin|(?:opt\/homebrew|usr\/local|home\/linuxbrew\/\.linuxbrew)\/cellar\/(?:codex|claude(?:-code)?|antigravity(?:-cli)?|pi(?:-coding-agent)?|omp|oh-my-pi)\/[^/]+\/bin|opt\/(?:(?:openai\/)?codex|(?:anthropic\/)?claude(?:-code)?|(?:google\/)?antigravity(?:-cli)?|agy|omp|oh-my-pi|pi|pi-coding-agent)(?:\/bin|\/resources(?:\/app)?\/bin)?|applications\/(?:antigravity|claude|codex)\.app\/contents\/(?:macos|bin|resources(?:\/app)?\/bin))$/.test(
       dirPath
     )
   ) {
     return true;
   }
   if (
-    /^(?:(?:\/mnt\/)?[a-z]:|\/mnt\/[a-z])\/(?:program files(?: \(x86\))?\/(?:nodejs|antigravity|claude|codex|openai\/codex|omp|pi)(?:\/bin)?|programdata\/chocolatey\/bin)$/.test(
+    /^(?:(?:\/mnt\/)?[a-z]:|\/mnt\/[a-z])\/(?:program files(?: \(x86\))?\/(?:nodejs|(?:openai\/)?codex|(?:anthropic\/)?claude(?:-code)?|(?:google\/)?antigravity(?:-cli)?|agy|omp|oh-my-pi|pi|pi-coding-agent)(?:\/bin|\/resources(?:\/app)?\/bin)?|program files\/windowsapps\/(?:openai\.codex|anthropic\.claude|google\.antigravity)[^/]*(?:\/bin|\/app(?:\/bin)?|\/resources(?:\/app)?\/bin)?|programdata\/chocolatey\/(?:bin|lib\/(?:codex|claude(?:-code)?|antigravity(?:-cli)?|omp|oh-my-pi|pi)\/tools(?:\/bin)?))$/.test(
       dirPath
     )
   ) {
@@ -2551,7 +2596,7 @@ function isInstalledCliShimDir(dirPath) {
   );
   if (homeMatch) {
     const relDir = homeMatch[1];
-    return /^(?:bin|\.bin|local\/bin|\.local\/bin|\.pi\/agent\/bin|\.omp\/bin|\.claude\/(?:bin|local)|\.(?:npm-global|npm-packages|bun|volta|yarn|cargo|nix-profile)\/bin|\.nvm\/versions\/node\/[^/]+\/bin|(?:\.fnm|\.local\/share\/fnm)\/node-versions\/[^/]+\/installation\/bin|(?:\.asdf|\.local\/share\/mise|scoop)\/shims|scoop\/apps\/(?:codex|claude(?:-code)?|antigravity(?:-cli)?|pi(?:-coding-agent)?|omp|oh-my-pi)\/[^/]+(?:\/bin)?|\.local\/share\/pnpm|library\/pnpm|appdata\/roaming\/npm|appdata\/local\/pnpm|appdata\/local\/(?:omp|pi|claude|agy)(?:\/bin)?|appdata\/local\/anthropicclaude(?:\/app-[^/]+)?|appdata\/local\/programs\/(?:antigravity|antigravity-cli|claude|claude-code|codex|omp|pi)(?:\/bin)?|appdata\/local\/microsoft\/winget\/links)$/.test(
+    return /^(?:bin|\.bin|local\/bin|\.local\/bin|\.pi\/agent\/bin|\.omp\/bin|\.codex\/bin|\.claude\/(?:bin|local)|\.gemini\/antigravity(?:-cli)?(?:\/bin)?|\.(?:npm-global|npm-packages|bun|volta|yarn|cargo|nix-profile)\/bin|\.nvm\/versions\/node\/[^/]+\/bin|(?:\.fnm|\.local\/share\/fnm)\/node-versions\/[^/]+\/installation\/bin|(?:\.asdf|\.local\/share\/mise|scoop)\/shims|scoop\/apps\/(?:codex|claude(?:-code)?|antigravity(?:-cli)?|pi(?:-coding-agent)?|omp|oh-my-pi)\/[^/]+(?:\/bin)?|\.local\/share\/pnpm|library\/pnpm|applications\/(?:antigravity|claude|codex)\.app\/contents\/(?:macos|bin|resources(?:\/app)?\/bin)|appdata\/roaming\/npm|appdata\/local\/pnpm|appdata\/local\/(?:omp|oh-my-pi|pi|pi-coding-agent|(?:openai\/)?codex|(?:anthropic\/)?claude(?:-code)?|(?:google\/)?antigravity(?:-cli)?|agy)(?:\/bin|\/resources(?:\/app)?\/bin)?|appdata\/local\/anthropicclaude(?:\/app-[^/]+(?:\/bin|\/resources(?:\/app)?\/bin)?)?|appdata\/local\/programs\/(?:(?:openai\/)?codex|(?:anthropic\/)?claude(?:-code)?|(?:google\/)?antigravity(?:-cli)?|agy|omp|oh-my-pi|pi|pi-coding-agent)(?:\/bin|\/resources(?:\/app)?\/bin)?|appdata\/local\/microsoft\/windowsapps|appdata\/local\/microsoft\/winget\/(?:links|packages\/(?:openai\.codex|anthropic\.claude|google\.antigravity|earendil[^/]*\.pi|oh-my-pi)[^/]*(?:\/bin)?))$/.test(
       relDir
     );
   }
