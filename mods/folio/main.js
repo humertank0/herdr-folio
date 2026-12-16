@@ -1894,13 +1894,131 @@ export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
 }
 
 const JS_RUNTIME_NAMES = new Set(["node", "nodejs", "bun", "deno"]);
-const RUNTIME_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-c", "--conditions"]);
-const RUNTIME_INLINE_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+const NODE_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--input-type",
+  "--env-file",
+  "--env-file-if-exists",
+  "--openssl-config",
+  "--redirect-warnings",
+  "--diagnostic-dir",
+  "--report-dir",
+  "--report-directory",
+  "--report-filename",
+  "--title",
+  "--watch-path",
+  "--localstorage-file",
+  "--dns-result-order",
+  "--icu-data-dir",
+  "--inspect-port",
+]);
+const BUN_VALUE_FLAGS = new Set([
+  "-r",
+  "--preload",
+  "--import",
+  "-c",
+  "--config",
+  "--cwd",
+  "--env-file",
+  "-l",
+  "--loader",
+  "--origin",
+  "--port",
+  "--conditions",
+  "-F",
+  "--filter",
+]);
+const DENO_VALUE_FLAGS = new Set([
+  "-c",
+  "--config",
+  "--import-map",
+  "--lock",
+  "--cert",
+  "--location",
+  "--seed",
+  "--v8-flags",
+  "--env-file",
+  "-L",
+  "--log-level",
+  "--ext",
+  "--preload",
+]);
+const RUNTIME_ABORT_FLAGS = new Set([
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
+  "-i",
+  "--interactive",
+  "--check",
+  "--test",
+  "-v",
+  "--version",
+  "-V",
+  "-h",
+  "--help",
+]);
+const BUN_NON_AGENT_SUBCOMMANDS = new Set([
+  "test",
+  "x",
+  "init",
+  "create",
+  "install",
+  "i",
+  "add",
+  "a",
+  "remove",
+  "rm",
+  "update",
+  "link",
+  "unlink",
+  "pm",
+  "build",
+  "upgrade",
+  "repl",
+  "exec",
+  "eval",
+]);
+const DENO_NON_AGENT_SUBCOMMANDS = new Set([
+  "eval",
+  "repl",
+  "test",
+  "bench",
+  "fmt",
+  "lint",
+  "check",
+  "compile",
+  "install",
+  "uninstall",
+  "add",
+  "remove",
+  "task",
+  "info",
+  "types",
+  "cache",
+  "upgrade",
+  "serve",
+  "init",
+  "jupyter",
+  "publish",
+  "coverage",
+  "doc",
+  "completions",
+]);
+const CLI_SHIM_DIRS = new Set(["bin", "sbin", ".bin", "npm", "shims"]);
 
-function stripBinStem(rawNameOrPath) {
+function stripBinStem(rawNameOrPath, allowScriptExt = true) {
   if (typeof rawNameOrPath !== "string" || !rawNameOrPath.trim()) return "";
   const base = rawNameOrPath.trim().replace(/\\/g, "/").split("/").pop() || "";
-  return base.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1|mjs|cjs|js)$/i, "");
+  const lower = base.toLowerCase();
+  if (!allowScriptExt && /\.(?:mjs|cjs|js|ts)$/i.test(lower)) return "";
+  return lower.replace(/\.(?:exe|cmd|bat|ps1|mjs|cjs|js|ts)$/i, "");
 }
 
 function matchDirectAgentStem(stem) {
@@ -1923,47 +2041,118 @@ function matchDirectAgentStem(stem) {
 
 function matchScriptAgentPath(rawScript) {
   if (typeof rawScript !== "string" || !rawScript.trim()) return "";
-  const direct = matchDirectAgentStem(stripBinStem(rawScript));
-  if (direct) return direct;
-  const norm = rawScript.trim().replace(/\\/g, "/").toLowerCase();
-  if (/(?:^|\/)(?:@google\/)?antigravity-cli(?:\/|$)/.test(norm)) return "agy";
-  if (/(?:^|\/)(?:@anthropic-ai\/)?claude-code(?:\/|$)/.test(norm)) return "claude";
-  if (/(?:^|\/)(?:@openai\/)?codex(?:\/|$)/.test(norm)) return "codex";
-  if (/(?:^|\/)pi-coding-agent(?:\/|$)/.test(norm)) return "pi";
-  if (/(?:^|\/)oh-my-pi(?:\/|$)/.test(norm)) return "omp";
+  let norm = rawScript.trim();
+  if (/^file:\/\//i.test(norm)) {
+    norm = norm.replace(/^file:\/\/(?:localhost)?/i, "");
+    try {
+      norm = decodeURIComponent(norm);
+    } catch {}
+  }
+  norm = norm.replace(/\\/g, "/");
+  const lower = norm.toLowerCase();
+
+  // 1. Deno / Bun `npm:<pkg>` specifiers
+  if (/^npm:(?:@google\/)?antigravity(?:-cli)?(?:@[^/]+)?(?:\/|$)/.test(lower)) return "agy";
+  if (/^npm:@anthropic-ai\/claude-code(?:@[^/]+)?(?:\/|$)/.test(lower)) return "claude";
+  if (/^npm:@openai\/codex(?:@[^/]+)?(?:\/|$)/.test(lower)) return "codex";
+  if (/^npm:(?:@mariozechner\/)?pi-coding-agent(?:@[^/]+)?(?:\/|$)/.test(lower)) return "pi";
+  if (/^npm:oh-my-pi(?:@[^/]+)?(?:\/|$)/.test(lower)) return "omp";
+
+  // 2. Installed package paths strictly anchored under `/node_modules/` or Deno's `/npm/<registry>/` cache
+  // (never matches ordinary user folders like `/workspace/codex/report.js`)
+  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/(?:@google\/)?antigravity(?:-cli)?\/.+/.test(lower)) return "agy";
+  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/@anthropic-ai\/claude-code\/.+/.test(lower)) return "claude";
+  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/@openai\/codex\/.+/.test(lower)) return "codex";
+  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/(?:@mariozechner\/)?pi-coding-agent\/.+/.test(lower)) return "pi";
+  if (/(?:^|\/)(?:node_modules|npm\/[^/]+)\/oh-my-pi\/.+/.test(lower)) return "omp";
+
+  // 3. Installed CLI bin/shim paths (e.g. `/usr/local/bin/codex`, `~/.local/bin/omp`, `.../bin/codex.js`)
+  if (!lower.includes("/")) return "";
+  const parts = lower.split("/").filter(Boolean);
+  if (parts.length < 2) return "";
+  const fileName = parts[parts.length - 1];
+  const parentDir = parts[parts.length - 2];
+  if (!CLI_SHIM_DIRS.has(parentDir)) return "";
+  return matchDirectAgentStem(stripBinStem(fileName, true));
+}
+
+function extractRuntimeEntrypoint(runtime, argv) {
+  const valueFlags =
+    runtime === "bun"
+      ? BUN_VALUE_FLAGS
+      : runtime === "deno"
+      ? DENO_VALUE_FLAGS
+      : NODE_VALUE_FLAGS;
+  let consumedRunSubcmd = false;
+
+  for (let i = 1; i < argv.length; i++) {
+    const tok = String(argv[i] ?? "").trim();
+    if (!tok) continue;
+    if (tok === "--") {
+      for (let j = i + 1; j < argv.length; j++) {
+        const nextTok = String(argv[j] ?? "").trim();
+        if (nextTok) return nextTok;
+      }
+      return "";
+    }
+    const flagName = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
+    if (RUNTIME_ABORT_FLAGS.has(flagName)) return "";
+    if ((runtime === "node" || runtime === "nodejs") && flagName === "-c") return "";
+    if (!tok.includes("=") && valueFlags.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+
+    if (!consumedRunSubcmd && (runtime === "bun" || runtime === "deno")) {
+      if (tok === "run") {
+        consumedRunSubcmd = true;
+        continue;
+      }
+      if (runtime === "bun" && BUN_NON_AGENT_SUBCOMMANDS.has(tok)) return "";
+      if (runtime === "deno" && DENO_NON_AGENT_SUBCOMMANDS.has(tok)) return "";
+    }
+    return tok;
+  }
   return "";
 }
 
 export function detectForegroundAgentKind(fgName, fgArgv) {
-  const nameStem = stripBinStem(fgName);
+  const nameStem = stripBinStem(fgName, false);
   const argv = Array.isArray(fgArgv) ? fgArgv : [];
-  const arg0Stem = argv.length > 0 ? stripBinStem(String(argv[0] ?? "")) : "";
+  const arg0Raw = argv.length > 0 ? String(argv[0] ?? "").trim() : "";
+  const arg0Stem = stripBinStem(arg0Raw, false);
+
+  const runtime = JS_RUNTIME_NAMES.has(nameStem)
+    ? nameStem
+    : JS_RUNTIME_NAMES.has(arg0Stem)
+    ? arg0Stem
+    : "";
+  if (runtime) {
+    if (arg0Raw && !JS_RUNTIME_NAMES.has(arg0Stem)) {
+      return matchScriptAgentPath(arg0Raw);
+    }
+    if (argv.length >= 2) {
+      const entry = extractRuntimeEntrypoint(runtime, argv);
+      return entry ? matchScriptAgentPath(entry) : "";
+    }
+    return "";
+  }
 
   const directFromName = matchDirectAgentStem(nameStem);
   const directFromArg0 = matchDirectAgentStem(arg0Stem);
   if (directFromName) {
     if (directFromArg0 && directFromArg0 !== directFromName) return "";
+    if (arg0Raw.includes("/") || arg0Raw.includes("\\")) {
+      const arg0PathKind = matchScriptAgentPath(arg0Raw);
+      if (arg0PathKind && arg0PathKind !== directFromName) return "";
+      if (!arg0PathKind && /\.(?:mjs|cjs|js|ts)$/i.test(arg0Raw)) return "";
+    }
     return directFromName;
   }
   if (!nameStem && directFromArg0) {
+    if (/\.(?:mjs|cjs|js|ts)$/i.test(arg0Raw)) return matchScriptAgentPath(arg0Raw);
     return directFromArg0;
-  }
-
-  const isJsRuntime = JS_RUNTIME_NAMES.has(nameStem) || (!nameStem && JS_RUNTIME_NAMES.has(arg0Stem));
-  if (isJsRuntime && argv.length >= 2) {
-    for (let i = 1; i < argv.length; i++) {
-      const tok = String(argv[i] ?? "").trim();
-      if (!tok) continue;
-      if (tok === "--") break;
-      const flagName = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
-      if (RUNTIME_INLINE_FLAGS.has(flagName)) return "";
-      if (!tok.includes("=") && RUNTIME_VALUE_FLAGS.has(tok)) {
-        i += 1;
-        continue;
-      }
-      if (tok.startsWith("-")) continue;
-      return matchScriptAgentPath(tok);
-    }
   }
   return "";
 }
