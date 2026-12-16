@@ -29,13 +29,21 @@ const KNOWN_AGENT_MAP = new Map([
   ["agy", "agy"],
   ["antigravity", "agy"],
   ["antigravity-cli", "agy"],
+  ["@google/antigravity-cli", "agy"],
   ["claude", "claude"],
   ["claude-code", "claude"],
+  ["@anthropic-ai/claude-code", "claude"],
   ["codex", "codex"],
   ["openai-codex", "codex"],
+  ["@openai/codex", "codex"],
   ["pi", "pi"],
+  ["pi-coding-agent", "pi"],
+  ["@earendil-works/pi-coding-agent", "pi"],
+  ["@mariozechner/pi-coding-agent", "pi"],
   ["omp", "omp"],
   ["oh-my-pi", "omp"],
+  ["@oh-my-pi/pi-coding-agent", "omp"],
+  ["@can1357/oh-my-pi", "omp"],
 ]);
 
 const SAFE_SESSION_ID_RE = /^(?!\.\.?$)(?!.*\.\.)[A-Za-z0-9._-]{1,128}$/;
@@ -56,17 +64,455 @@ export function normPathKey(raw) {
   return s;
 }
 
+const CODEX_VALUE_FLAGS = new Set([
+  "-c",
+  "--config",
+  "--enable",
+  "--disable",
+  "--remote",
+  "--remote-auth-token-env",
+  "-i",
+  "--image",
+  "-m",
+  "--model",
+  "--local-provider",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-C",
+  "--cd",
+  "--add-dir",
+  "-a",
+  "--ask-for-approval",
+  "--thread-source",
+  "--cyber-access-program",
+  "--output-schema",
+  "--color",
+  "-o",
+  "--output-last-message",
+]);
+
+const CLAUDE_VALUE_FLAGS = new Set([
+  "--add-dir",
+  "--agent",
+  "--agents",
+  "--allowedTools",
+  "--allowed-tools",
+  "--append-system-prompt",
+  "--append-system-prompt-file",
+  "--autocompact",
+  "--betas",
+  "--debug-file",
+  "--disallowedTools",
+  "--disallowed-tools",
+  "--effort",
+  "--environment",
+  "--fallback-model",
+  "--file",
+  "--input-format",
+  "--json-schema",
+  "--max-budget-usd",
+  "--mcp-config",
+  "--model",
+  "-n",
+  "--name",
+  "--output-format",
+  "--permission-mode",
+  "--permission-prompts",
+  "--permission-prompt-tool",
+  "--plugin-dir",
+  "--plugin-url",
+  "--remote-control-session-name-prefix",
+  "--setting-sources",
+  "--settings",
+  "--system-prompt",
+  "--system-prompt-file",
+  "--system-prompt-snapshot",
+  "--tools",
+]);
+
+const CLAUDE_NON_SESSION_SUBCOMMANDS = new Set([
+  "accept-program",
+  "agents",
+  "auth",
+  "auto-mode",
+  "doctor",
+  "gateway",
+  "import",
+  "install",
+  "kill",
+  "logs",
+  "mcp",
+  "plugin",
+  "plugins",
+  "purge",
+  "respawn",
+  "rm",
+  "setup-token",
+  "stop",
+  "ultrareview",
+  "update",
+  "upgrade",
+]);
+
+const AGY_SESSION_FLAGS = new Set([
+  "-r",
+  "--resume",
+  "-resume",
+  "--conversation",
+  "-conversation",
+  "--conversation-id",
+  "-conversation-id",
+]);
+
+const AGY_VALUE_FLAGS = new Set([
+  "--add-dir",
+  "-add-dir",
+  "--agent",
+  "-agent",
+  "--effort",
+  "-effort",
+  "--hub-port",
+  "-hub-port",
+  "-i",
+  "--prompt-interactive",
+  "-prompt-interactive",
+  "--input-format",
+  "-input-format",
+  "--json-schema",
+  "-json-schema",
+  "--log-file",
+  "-log-file",
+  "--mode",
+  "-mode",
+  "--model",
+  "-model",
+  "--output-format",
+  "-output-format",
+  "-p",
+  "--print",
+  "-print",
+  "--prompt",
+  "-prompt",
+  "--print-timeout",
+  "-print-timeout",
+  "--project",
+  "-project",
+  "--settings",
+  "-settings",
+]);
+
+const AGY_NON_SESSION_SUBCOMMANDS = new Set([
+  "acp",
+  "agent",
+  "agents",
+  "changelog",
+  "conversations",
+  "help",
+  "install",
+  "login",
+  "logout",
+  "mcp",
+  "mic-serve",
+  "models",
+  "plugin",
+  "plugins",
+  "remote-control",
+  "update",
+  "usage",
+]);
+
+const OMP_VALUE_FLAGS = new Set([
+  "--model",
+  "--smol",
+  "--slow",
+  "--plan",
+  "--preset",
+  "--goal",
+  "--prewalk-into",
+  "--plan-yolo-into",
+  "--provider",
+  "--api-key",
+  "--system-prompt",
+  "--system-prompt-template",
+  "--append-system-prompt",
+  "--agent-name",
+  "--profile",
+  "--alias",
+  "--cwd",
+  "--mode",
+  "--config",
+  "--add-dir",
+  "--session-dir",
+  "--models",
+  "--tools",
+  "--thinking",
+  "--service-tier",
+  "--hook",
+  "-e",
+  "--extension",
+  "--skills",
+  "--skill",
+  "--only-mcp",
+  "--export",
+  "--spinner-interval",
+  "--max-fps",
+  "--motion",
+  "--prepaint",
+  "--max-time",
+  "--output-schema",
+  "--output-schema-mode",
+  "--warn-cost",
+  "--max-cost",
+  "--approval-mode",
+  "--plugin-dir",
+  "-n",
+  "--name",
+]);
+
+const PI_VALUE_FLAGS = new Set([
+  "--provider",
+  "--model",
+  "--api-key",
+  "--system-prompt",
+  "--append-system-prompt",
+  "-n",
+  "--name",
+  "--fork",
+  "--session-dir",
+  "--models",
+  "-t",
+  "--tools",
+  "-xt",
+  "--exclude-tools",
+  "--thinking",
+  "--export",
+  "-e",
+  "--extension",
+  "--skill",
+  "--prompt-template",
+  "--theme",
+  "--use-theme",
+  "--tui-mode",
+]);
+
+function parseCodexSessionArgs(agentArgs, cleanToken) {
+  let state = "top";
+  let sawLast = false;
+  for (let i = 0; i < agentArgs.length; i++) {
+    const a = String(agentArgs[i] ?? "").trim();
+    if (!a) continue;
+    if (a === "--") {
+      if (state !== "resume" || sawLast) return "";
+      for (let j = i + 1; j < agentArgs.length; j++) {
+        const nextTok = String(agentArgs[j] ?? "").trim();
+        if (nextTok) return cleanToken(nextTok, false);
+      }
+      return "";
+    }
+    if (a === "--last") {
+      if (state === "resume") sawLast = true;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      if (!a.includes("=") && CODEX_VALUE_FLAGS.has(a)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (state === "top") {
+      if (a === "resume") {
+        state = "resume";
+        continue;
+      }
+      if (a === "exec" || a === "e") {
+        state = "exec";
+        continue;
+      }
+      return "";
+    }
+    if (state === "exec") {
+      if (a === "resume") {
+        state = "resume";
+        continue;
+      }
+      return "";
+    }
+    if (state === "resume") {
+      if (sawLast) return "";
+      return cleanToken(a, false);
+    }
+  }
+  return "";
+}
+
+function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
+  if (kind === "codex") {
+    return parseCodexSessionArgs(agentArgs, cleanToken);
+  }
+
+  if (kind === "claude") {
+    let explicitSessionId = "";
+    let resumeId = "";
+    let forked = false;
+    let seenPositional = false;
+    for (let i = 0; i < agentArgs.length; i++) {
+      const a = String(agentArgs[i] ?? "").trim();
+      if (!a) continue;
+      if (a === "--") break;
+      if (a === "--fork-session") {
+        forked = true;
+        continue;
+      }
+      const eq = a.indexOf("=");
+      if (eq > 0) {
+        const f = a.slice(0, eq);
+        const val = a.slice(eq + 1);
+        if (f === "--session-id") {
+          const hit = cleanToken(val, false);
+          if (hit) explicitSessionId = hit;
+        } else if (f === "--resume" || f === "-r") {
+          const hit = cleanToken(val, false);
+          if (hit) resumeId = hit;
+        }
+        continue;
+      }
+      if (a === "--session-id" && i + 1 < agentArgs.length) {
+        const hit = cleanToken(agentArgs[++i], false);
+        if (hit) explicitSessionId = hit;
+        continue;
+      }
+      if ((a === "--resume" || a === "-r") && i + 1 < agentArgs.length) {
+        const nextTok = String(agentArgs[i + 1] ?? "").trim();
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          const hit = cleanToken(nextTok, false);
+          if (hit) resumeId = hit;
+        }
+        continue;
+      }
+      if (a.startsWith("-")) {
+        if (CLAUDE_VALUE_FLAGS.has(a)) i += 1;
+        continue;
+      }
+      if (!seenPositional) {
+        seenPositional = true;
+        if (!explicitSessionId && !resumeId && CLAUDE_NON_SESSION_SUBCOMMANDS.has(a)) {
+          return "";
+        }
+      }
+    }
+    if (explicitSessionId) return explicitSessionId;
+    if (forked) return "";
+    return resumeId;
+  }
+
+  if (kind === "agy") {
+    let seenPositional = false;
+    for (let i = 0; i < agentArgs.length; i++) {
+      const a = String(agentArgs[i] ?? "").trim();
+      if (!a) continue;
+      if (a === "--") break;
+      const eq = a.indexOf("=");
+      if (eq > 0) {
+        const f = a.slice(0, eq);
+        if (AGY_SESSION_FLAGS.has(f)) {
+          const hit = cleanToken(a.slice(eq + 1), false);
+          if (hit) return hit;
+        }
+        continue;
+      }
+      if (AGY_SESSION_FLAGS.has(a) && i + 1 < agentArgs.length) {
+        const hit = cleanToken(agentArgs[++i], false);
+        if (hit) return hit;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        if (AGY_VALUE_FLAGS.has(a)) i += 1;
+        continue;
+      }
+      if (!seenPositional) {
+        seenPositional = true;
+        if (AGY_NON_SESSION_SUBCOMMANDS.has(a)) return "";
+      }
+    }
+    return "";
+  }
+
+  if (kind === "omp") {
+    for (let i = 0; i < agentArgs.length; i++) {
+      const a = String(agentArgs[i] ?? "").trim();
+      if (!a) continue;
+      if (a === "--") break;
+      const eq = a.indexOf("=");
+      if (eq > 0) {
+        const f = a.slice(0, eq);
+        if (f === "--resume" || f === "-r" || f === "--restore" || f === "--session" || f === "--session-id") {
+          const hit = cleanToken(a.slice(eq + 1), f !== "--session-id");
+          if (hit) return hit;
+        }
+        continue;
+      }
+      if ((a === "--restore" || a === "--session" || a === "--session-id") && i + 1 < agentArgs.length) {
+        const hit = cleanToken(agentArgs[++i], a !== "--session-id");
+        if (hit) return hit;
+        continue;
+      }
+      if ((a === "--resume" || a === "-r") && i + 1 < agentArgs.length) {
+        const nextTok = String(agentArgs[i + 1] ?? "").trim();
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          const hit = cleanToken(nextTok, true);
+          if (hit) return hit;
+        }
+        continue;
+      }
+      if (a.startsWith("-") && OMP_VALUE_FLAGS.has(a)) {
+        i += 1;
+      }
+    }
+    return "";
+  }
+
+  if (kind === "pi") {
+    for (let i = 0; i < agentArgs.length; i++) {
+      const a = String(agentArgs[i] ?? "").trim();
+      if (!a) continue;
+      if (a === "--") break;
+      const eq = a.indexOf("=");
+      if (eq > 0) {
+        const f = a.slice(0, eq);
+        if (f === "--session" || f === "--session-id" || f === "--resume") {
+          const hit = cleanToken(a.slice(eq + 1), f !== "--session-id");
+          if (hit) return hit;
+        }
+        continue;
+      }
+      if ((a === "--session" || a === "--session-id") && i + 1 < agentArgs.length) {
+        const hit = cleanToken(agentArgs[++i], a === "--session");
+        if (hit) return hit;
+        continue;
+      }
+      if (a === "--print" || a === "-p") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("@") && (!nextTok.startsWith("-") || nextTok.startsWith("---"))) {
+          i += 1;
+        }
+        continue;
+      }
+      if (a.startsWith("-") && PI_VALUE_FLAGS.has(a)) {
+        i += 1;
+      }
+    }
+    return "";
+  }
+
+  return "";
+}
+
 export function extractArgvSessionHint(argv, fgName = "") {
-  if (!Array.isArray(argv)) return "";
-  const flags = new Set([
-    "--resume",
-    "-r",
-    "--session",
-    "--session-id",
-    "--conversation",
-    "--conversation-id",
-    "--restore",
-  ]);
+  if (!Array.isArray(argv) || argv.length === 0) return "";
   const cleanToken = (val, allowJsonlPath = false) => {
     if (typeof val !== "string") return "";
     let v = val.trim();
@@ -79,22 +525,58 @@ export function extractArgvSessionHint(argv, fgName = "") {
     if (v.endsWith(".jsonl")) v = v.slice(0, -6);
     return SAFE_SESSION_ID_RE.test(v) ? v : "";
   };
-  const agentArgs = sliceAgentArgsAfterEntrypoint(argv, fgName);
-  for (let i = 0; i < agentArgs.length; i++) {
-    const a = String(agentArgs[i] ?? "").trim();
+
+  const { kind, agentArgs } = resolveAgentInvocation(fgName, argv);
+  if (kind) {
+    return parseAgentSessionArgs(kind, agentArgs, cleanToken);
+  }
+
+  // Fallback only for synthetic flag-only / generic test invocations (never for failed runtime or explicit-path checks)
+  const nameStem = stripBinStem(fgName, false);
+  const arg0Raw = String(argv[0] ?? "").trim();
+  const arg0Stem = stripBinStem(arg0Raw, false);
+  const hasExplicitPath =
+    arg0Raw.includes("/") || arg0Raw.includes("\\") || /^file:\/\//i.test(arg0Raw) || /^npm:/i.test(arg0Raw);
+  if (
+    (typeof fgName === "string" && fgName.trim()) ||
+    hasExplicitPath ||
+    JS_RUNTIME_NAMES.has(nameStem) ||
+    JS_RUNTIME_NAMES.has(arg0Stem)
+  ) {
+    return "";
+  }
+
+  const genericFlags = new Set([
+    "--resume",
+    "-r",
+    "--session",
+    "--session-id",
+    "--conversation",
+    "--conversation-id",
+    "--restore",
+  ]);
+  const genericValueFlags = new Set(["-m", "--model", "-p", "--profile", "-c", "--config", "-C", "--cd", "-n", "--name"]);
+  const tail = arg0Raw.startsWith("-") ? argv : argv.slice(1);
+  for (let i = 0; i < tail.length; i++) {
+    const a = String(tail[i] ?? "").trim();
     if (!a) continue;
     if (a === "--") break;
     const eq = a.indexOf("=");
     if (eq > 0) {
       const f = a.slice(0, eq);
-      if (flags.has(f)) {
+      if (genericFlags.has(f)) {
         const hit = cleanToken(a.slice(eq + 1), f === "--restore" || f === "--session");
         if (hit) return hit;
       }
+      continue;
     }
-    if ((flags.has(a) || a === "resume") && i + 1 < agentArgs.length) {
-      const hit = cleanToken(agentArgs[i + 1], a === "--restore" || a === "--session");
+    if (genericFlags.has(a) && i + 1 < tail.length) {
+      const hit = cleanToken(tail[++i], a === "--restore" || a === "--session");
       if (hit) return hit;
+      continue;
+    }
+    if (a.startsWith("-") && genericValueFlags.has(a)) {
+      i += 1;
     }
   }
   return "";
@@ -2017,27 +2499,27 @@ const AGENT_PACKAGE_SPECS = [
   {
     kind: "agy",
     pkgRe: "(?:@google\\/)?antigravity(?:-cli)?",
-    entryRe: /^(?:(?:dist|bin)\/)?(?:cli|index|agy|antigravity(?:-cli)?)\.[cm]?js$|^bin\/(?:agy|antigravity(?:-cli)?)(?:\.exe)?$/,
+    entryRe: /^(?:(?:dist(?:\/bundle)?|bin)\/)?(?:cli|index|agy|antigravity(?:-cli)?)\.[cm]?js$|^bin\/(?:agy|antigravity(?:-cli)?)(?:\.exe)?$/,
   },
   {
     kind: "claude",
-    pkgRe: "@anthropic-ai\\/claude-code",
-    entryRe: /^(?:(?:dist\/)?cli\.[cm]?js|bin\/claude(?:-code)?(?:\.(?:[cm]?js|exe))?)$/,
+    pkgRe: "@anthropic-ai\\/claude-code(?:-(?:linux|darwin|win32)-(?:x64|arm64)(?:-musl)?)?",
+    entryRe: /^(?:(?:dist(?:\/bundle)?\/)?cli\.[cm]?js|(?:(?:bin|vendor\/[^/]+)\/)?claude(?:-code)?(?:\.(?:[cm]?js|exe))?)$/,
   },
   {
     kind: "codex",
-    pkgRe: "@openai\\/codex(?:-(?:linux|darwin|win32)-(?:x64|arm64))?",
+    pkgRe: "@openai\\/codex(?:-(?:linux|darwin|win32)-(?:x64|arm64)(?:-musl)?)?",
     entryRe: /^(?:bin\/codex(?:-cli|-tui)?(?:\.(?:[cm]?js|exe))?|(?:dist\/)?cli\.[cm]?js|vendor\/[^/]+\/(?:bin|codex)\/codex(?:\.exe)?)$/,
   },
   {
     kind: "pi",
-    pkgRe: "(?:@mariozechner\\/)?pi-coding-agent",
-    entryRe: /^(?:(?:dist\/)?cli\.[cm]?js|bin\/pi(?:-coding-agent)?(?:\.(?:[cm]?js|exe))?)$/,
+    pkgRe: "(?:@(?:earendil-works|mariozechner)\\/)?pi-coding-agent",
+    entryRe: /^(?:(?:dist\/(?:bundle\/)?)?cli\.[cm]?js|bin\/pi(?:-coding-agent)?(?:\.(?:[cm]?js|exe))?)$/,
   },
   {
     kind: "omp",
-    pkgRe: "(?:@can1357\\/)?oh-my-pi",
-    entryRe: /^(?:bin\/(?:oh-my-pi|omp)(?:\.(?:[cm]?js|exe))?|(?:dist\/)?cli\.[cm]?js)$/,
+    pkgRe: "(?:@oh-my-pi\\/pi-coding-agent|(?:@can1357\\/)?oh-my-pi)",
+    entryRe: /^(?:(?:dist\/(?:bundle\/)?)?cli\.[cm]?js|src\/cli\.ts|bin\/(?:oh-my-pi|omp)(?:\.(?:[cm]?js|ts|exe))?)$/,
   },
 ].map((spec) => ({
   ...spec,
@@ -2051,14 +2533,14 @@ function isInstalledCliShimDir(dirPath) {
   if (!dirPath) return false;
   if (/(?:^|\/)node_modules\/\.bin$/.test(dirPath)) return true;
   if (
-    /^\/(?:usr\/local\/s?bin|usr\/s?bin|s?bin|opt\/homebrew\/bin|opt\/local\/bin|snap\/bin|home\/linuxbrew\/\.linuxbrew\/bin|run\/current-system\/sw\/bin|nix\/store\/[^/]+\/bin)$/.test(
+    /^\/(?:usr\/local\/s?bin|usr\/s?bin|s?bin|opt\/homebrew\/s?bin|opt\/local\/s?bin|snap\/bin|home\/linuxbrew\/\.linuxbrew\/s?bin|run\/current-system\/sw\/bin|nix\/store\/[^/]+\/bin|(?:opt\/homebrew|usr\/local|home\/linuxbrew\/\.linuxbrew)\/cellar\/(?:codex|claude(?:-code)?|antigravity(?:-cli)?|pi(?:-coding-agent)?|omp|oh-my-pi)\/[^/]+\/bin|applications\/(?:antigravity|claude|codex)\.app\/contents\/(?:macos|bin|resources\/app\/bin))$/.test(
       dirPath
     )
   ) {
     return true;
   }
   if (
-    /^(?:(?:\/mnt\/)?[a-z]:|\/mnt\/[a-z])\/program files(?: \(x86\))?\/(?:nodejs|antigravity|claude)(?:\/bin)?$/.test(
+    /^(?:(?:\/mnt\/)?[a-z]:|\/mnt\/[a-z])\/(?:program files(?: \(x86\))?\/(?:nodejs|antigravity|claude|codex|openai\/codex|omp|pi)(?:\/bin)?|programdata\/chocolatey\/bin)$/.test(
       dirPath
     )
   ) {
@@ -2069,7 +2551,7 @@ function isInstalledCliShimDir(dirPath) {
   );
   if (homeMatch) {
     const relDir = homeMatch[1];
-    return /^(?:\.(?:local|npm-global|npm-packages|bun|volta|yarn|cargo|nix-profile)\/bin|\.nvm\/versions\/node\/[^/]+\/bin|(?:\.fnm|\.local\/share\/fnm)\/node-versions\/[^/]+\/installation\/bin|(?:\.asdf|\.local\/share\/mise|scoop)\/shims|\.local\/share\/pnpm|library\/pnpm|appdata\/roaming\/npm|appdata\/local\/pnpm|appdata\/local\/(?:agy\/bin|programs\/(?:antigravity|claude)(?:\/bin)?))$/.test(
+    return /^(?:bin|\.bin|local\/bin|\.local\/bin|\.pi\/agent\/bin|\.omp\/bin|\.claude\/(?:bin|local)|\.(?:npm-global|npm-packages|bun|volta|yarn|cargo|nix-profile)\/bin|\.nvm\/versions\/node\/[^/]+\/bin|(?:\.fnm|\.local\/share\/fnm)\/node-versions\/[^/]+\/installation\/bin|(?:\.asdf|\.local\/share\/mise|scoop)\/shims|scoop\/apps\/(?:codex|claude(?:-code)?|antigravity(?:-cli)?|pi(?:-coding-agent)?|omp|oh-my-pi)\/[^/]+(?:\/bin)?|\.local\/share\/pnpm|library\/pnpm|appdata\/roaming\/npm|appdata\/local\/pnpm|appdata\/local\/(?:omp|pi|claude|agy)(?:\/bin)?|appdata\/local\/anthropicclaude(?:\/app-[^/]+)?|appdata\/local\/programs\/(?:antigravity|antigravity-cli|claude|claude-code|codex|omp|pi)(?:\/bin)?|appdata\/local\/microsoft\/winget\/links)$/.test(
       relDir
     );
   }
@@ -2140,6 +2622,15 @@ function matchScriptAgentPath(rawScript) {
     }
   }
 
+  // 2.5. Claude Code official native installer versioned binaries (`~/.local/share/claude/versions/<ver>`)
+  if (
+    /^(?:~|\/home\/[^/]+|\/users\/[^/]+|\/root|(?:\/mnt\/)?[a-z]:\/users\/[^/]+|\/mnt\/[a-z]\/users\/[^/]+)\/(?:\.local\/share|appdata\/local)\/claude\/versions\/[0-9]+\.[0-9]+\.[0-9]+[^/]*$/.test(
+      lower
+    )
+  ) {
+    return "claude";
+  }
+
   // 3. Actual installed OS / package-manager CLI shim paths (non-JS shim filenames only;
   // rejects arbitrary project `bin/codex.js` or `/workspace/proj/bin/codex`)
   const slashIdx = lower.lastIndexOf("/");
@@ -2197,32 +2688,9 @@ function extractRuntimeEntrypoint(runtime, argv) {
   return extractRuntimeEntrypointInfo(runtime, argv).entry;
 }
 
-function sliceAgentArgsAfterEntrypoint(argv, fgName = "") {
-  if (!Array.isArray(argv) || argv.length === 0) return [];
-  const nameStem = stripBinStem(fgName, false);
-  const arg0Raw = String(argv[0] ?? "").trim();
-  const arg0Stem = stripBinStem(arg0Raw, false);
-  const runtime = JS_RUNTIME_NAMES.has(nameStem)
-    ? nameStem
-    : JS_RUNTIME_NAMES.has(arg0Stem)
-    ? arg0Stem
-    : "";
-  if (runtime) {
-    if (arg0Raw && !JS_RUNTIME_NAMES.has(arg0Stem)) {
-      return matchScriptAgentPath(arg0Raw) ? argv.slice(1) : [];
-    }
-    if (argv.length >= 2) {
-      const { entry, index } = extractRuntimeEntrypointInfo(runtime, argv);
-      if (!entry || index < 1 || !matchScriptAgentPath(entry)) return [];
-      return argv.slice(index + 1);
-    }
-    return [];
-  }
-  return argv.slice(1);
-}
-
-export function detectForegroundAgentKind(fgName, fgArgv) {
-  const nameStem = stripBinStem(fgName, false);
+function resolveAgentInvocation(fgName, fgArgv) {
+  const rawName = typeof fgName === "string" ? fgName.trim() : "";
+  const nameStem = stripBinStem(rawName, false);
   const argv = Array.isArray(fgArgv) ? fgArgv : [];
   const arg0Raw = argv.length > 0 ? String(argv[0] ?? "").trim() : "";
   const arg0Stem = stripBinStem(arg0Raw, false);
@@ -2234,31 +2702,44 @@ export function detectForegroundAgentKind(fgName, fgArgv) {
     : "";
   if (runtime) {
     if (arg0Raw && !JS_RUNTIME_NAMES.has(arg0Stem)) {
-      return matchScriptAgentPath(arg0Raw);
+      const kind = matchScriptAgentPath(arg0Raw);
+      return kind ? { kind, agentArgs: argv.slice(1) } : { kind: "", agentArgs: [] };
     }
     if (argv.length >= 2) {
-      const entry = extractRuntimeEntrypoint(runtime, argv);
-      return entry ? matchScriptAgentPath(entry) : "";
+      const { entry, index } = extractRuntimeEntrypointInfo(runtime, argv);
+      const kind = entry && index >= 1 ? matchScriptAgentPath(entry) : "";
+      return kind ? { kind, agentArgs: argv.slice(index + 1) } : { kind: "", agentArgs: [] };
     }
-    return "";
+    return { kind: "", agentArgs: [] };
   }
 
   const directFromName = matchDirectAgentStem(nameStem);
   const directFromArg0 = matchDirectAgentStem(arg0Stem);
+  const arg0HasPath =
+    arg0Raw.includes("/") ||
+    arg0Raw.includes("\\") ||
+    /^file:\/\//i.test(arg0Raw) ||
+    /^npm:/i.test(arg0Raw);
+
+  if (arg0HasPath) {
+    const arg0PathKind = matchScriptAgentPath(arg0Raw);
+    if (!arg0PathKind) return { kind: "", agentArgs: [] };
+    if (directFromName && directFromName !== arg0PathKind) return { kind: "", agentArgs: [] };
+    return { kind: arg0PathKind, agentArgs: argv.slice(1) };
+  }
+
   if (directFromName) {
-    if (directFromArg0 && directFromArg0 !== directFromName) return "";
-    if (arg0Raw.includes("/") || arg0Raw.includes("\\")) {
-      const arg0PathKind = matchScriptAgentPath(arg0Raw);
-      if (arg0PathKind && arg0PathKind !== directFromName) return "";
-      if (!arg0PathKind && /\.(?:mjs|cjs|js|ts)$/i.test(arg0Raw)) return "";
-    }
-    return directFromName;
+    if (arg0Raw && directFromArg0 !== directFromName) return { kind: "", agentArgs: [] };
+    return { kind: directFromName, agentArgs: argv.slice(1) };
   }
-  if (!nameStem && directFromArg0) {
-    if (/\.(?:mjs|cjs|js|ts)$/i.test(arg0Raw)) return matchScriptAgentPath(arg0Raw);
-    return directFromArg0;
+  if (!rawName && directFromArg0) {
+    return { kind: directFromArg0, agentArgs: argv.slice(1) };
   }
-  return "";
+  return { kind: "", agentArgs: [] };
+}
+
+export function detectForegroundAgentKind(fgName, fgArgv) {
+  return resolveAgentInvocation(fgName, fgArgv).kind;
 }
 
 // Strict allowlist check: only returns a non-zero PID when `foreground` positively identifies a recognized coding agent
