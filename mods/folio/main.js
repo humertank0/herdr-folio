@@ -132,6 +132,18 @@ const CLAUDE_VALUE_FLAGS = new Set([
   "--tools",
 ]);
 
+const CLAUDE_OPTIONAL_VALUE_FLAGS = new Set([
+  "-d",
+  "--debug",
+  "-w",
+  "--worktree",
+  "--cloud",
+  "--from-pr",
+  "--prompt-suggestions",
+  "--remote-control",
+  "--teleport",
+]);
+
 const CLAUDE_NON_SESSION_SUBCOMMANDS = new Set([
   "accept-program",
   "agents",
@@ -190,11 +202,6 @@ const AGY_VALUE_FLAGS = new Set([
   "-model",
   "--output-format",
   "-output-format",
-  "-p",
-  "--print",
-  "-print",
-  "--prompt",
-  "-prompt",
   "--print-timeout",
   "-print-timeout",
   "--project",
@@ -227,9 +234,7 @@ const OMP_VALUE_FLAGS = new Set([
   "--model",
   "--smol",
   "--slow",
-  "--plan",
   "--preset",
-  "--goal",
   "--prewalk-into",
   "--plan-yolo-into",
   "--provider",
@@ -238,6 +243,8 @@ const OMP_VALUE_FLAGS = new Set([
   "--system-prompt-template",
   "--append-system-prompt",
   "--agent-name",
+  "--provider-session-id",
+  "--prompt-cache-key",
   "--profile",
   "--alias",
   "--cwd",
@@ -252,6 +259,7 @@ const OMP_VALUE_FLAGS = new Set([
   "--hook",
   "-e",
   "--extension",
+  "--trusted-extension",
   "--skills",
   "--skill",
   "--only-mcp",
@@ -279,7 +287,6 @@ const PI_VALUE_FLAGS = new Set([
   "--append-system-prompt",
   "-n",
   "--name",
-  "--fork",
   "--session-dir",
   "--models",
   "-t",
@@ -293,9 +300,9 @@ const PI_VALUE_FLAGS = new Set([
   "--skill",
   "--prompt-template",
   "--theme",
-  "--use-theme",
-  "--tui-mode",
 ]);
+
+const PI_OPTIONAL_VALUE_FLAGS = new Set(["--use-theme", "--tui-mode", "--list-models"]);
 
 function parseCodexSessionArgs(agentArgs, cleanToken) {
   let state = "top";
@@ -390,8 +397,12 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         }
         continue;
       }
-      if (a === "--session-id" && i + 1 < agentArgs.length) {
-        explicitSessionId = cleanToken(agentArgs[++i], false);
+      if (a === "--session-id") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          explicitSessionId = cleanToken(nextTok, false);
+        }
         continue;
       }
       if (a === "--resume" || a === "-r") {
@@ -405,7 +416,12 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         continue;
       }
       if (a.startsWith("-")) {
-        if (CLAUDE_VALUE_FLAGS.has(a)) i += 1;
+        if (CLAUDE_VALUE_FLAGS.has(a)) {
+          i += 1;
+        } else if (CLAUDE_OPTIONAL_VALUE_FLAGS.has(a)) {
+          const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+          if (nextTok && !nextTok.startsWith("-")) i += 1;
+        }
         continue;
       }
       if (!seenPositional) {
@@ -439,8 +455,14 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         }
         continue;
       }
-      if (AGY_SESSION_FLAGS.has(a) && i + 1 < agentArgs.length) {
-        convId = cleanToken(agentArgs[++i], false);
+      if (AGY_SESSION_FLAGS.has(a)) {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          convId = cleanToken(nextTok, false);
+        } else {
+          convId = "";
+        }
         continue;
       }
       if (a.startsWith("-")) {
@@ -456,8 +478,11 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
   }
 
   if (kind === "omp") {
+    let explicitSessionId = "";
     let sessionHint = "";
     let noSession = false;
+    let hasFork = false;
+    let hasGoal = false;
     for (let i = 0; i < agentArgs.length; i++) {
       const a = String(agentArgs[i] ?? "").trim();
       if (!a) continue;
@@ -473,16 +498,37 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
       const eq = a.indexOf("=");
       if (eq > 0) {
         const f = a.slice(0, eq);
-        if (f === "--resume" || f === "-r" || f === "--restore" || f === "--session" || f === "--session-id") {
-          sessionHint = cleanToken(a.slice(eq + 1), f !== "--session-id");
+        const val = a.slice(eq + 1);
+        if (f === "--session-id") {
+          explicitSessionId = cleanToken(val, false);
+        } else if (f === "--resume" || f === "-r" || f === "--session") {
+          sessionHint = val.trim() ? cleanToken(val, true) : "";
+        } else if (f === "--restore") {
+          if (val.trim()) sessionHint = cleanToken(val, true);
+        } else if (f === "--fork") {
+          hasFork = true;
+        } else if (f === "--goal") {
+          hasGoal = true;
         }
         continue;
       }
-      if ((a === "--restore" || a === "--session" || a === "--session-id") && i + 1 < agentArgs.length) {
-        sessionHint = cleanToken(agentArgs[++i], a !== "--session-id");
+      if (a === "--session-id") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          explicitSessionId = cleanToken(nextTok, false);
+        }
         continue;
       }
-      if (a === "--resume" || a === "-r") {
+      if (a === "--restore") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          sessionHint = cleanToken(nextTok, true);
+        }
+        continue;
+      }
+      if (a === "--resume" || a === "-r" || a === "--session") {
         const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
         if (nextTok && !nextTok.startsWith("-")) {
           i += 1;
@@ -492,11 +538,29 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         }
         continue;
       }
+      if (a === "--fork") {
+        hasFork = true;
+        if (i + 1 < agentArgs.length) i += 1;
+        continue;
+      }
+      if (a === "--goal") {
+        hasGoal = true;
+        if (i + 1 < agentArgs.length) i += 1;
+        continue;
+      }
+      if (a === "--plan") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("-")) i += 1;
+        continue;
+      }
       if (a.startsWith("-") && OMP_VALUE_FLAGS.has(a)) {
         i += 1;
       }
     }
-    return noSession ? "" : sessionHint;
+    if (noSession || hasGoal) return "";
+    if (explicitSessionId) return explicitSessionId;
+    if (hasFork) return "";
+    return sessionHint;
   }
 
   if (kind === "pi") {
@@ -524,12 +588,20 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         }
         continue;
       }
-      if (a === "--session-id" && i + 1 < agentArgs.length) {
-        sessionId = cleanToken(agentArgs[++i], false);
+      if (a === "--session-id") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          sessionId = cleanToken(nextTok, false);
+        }
         continue;
       }
-      if (a === "--session" && i + 1 < agentArgs.length) {
-        sessionFile = cleanToken(agentArgs[++i], true);
+      if (a === "--session") {
+        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+        if (nextTok && !nextTok.startsWith("-")) {
+          i += 1;
+          sessionFile = cleanToken(nextTok, true);
+        }
         continue;
       }
       if (a === "--fork") {
@@ -544,8 +616,13 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         }
         continue;
       }
-      if (a.startsWith("-") && PI_VALUE_FLAGS.has(a)) {
-        i += 1;
+      if (a.startsWith("-")) {
+        if (PI_VALUE_FLAGS.has(a)) {
+          i += 1;
+        } else if (PI_OPTIONAL_VALUE_FLAGS.has(a)) {
+          const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
+          if (nextTok && !nextTok.startsWith("-")) i += 1;
+        }
       }
     }
     if (noSession) return "";
@@ -616,8 +693,14 @@ export function extractArgvSessionHint(argv, fgName = "") {
       }
       continue;
     }
-    if (genericFlags.has(a) && i + 1 < tail.length) {
-      genericHit = cleanToken(tail[++i], a === "--restore" || a === "--session");
+    if (genericFlags.has(a)) {
+      const nextTok = i + 1 < tail.length ? String(tail[i + 1] ?? "").trim() : "";
+      if (nextTok && !nextTok.startsWith("-")) {
+        i += 1;
+        genericHit = cleanToken(nextTok, a === "--restore" || a === "--session");
+      } else if (a !== "--restore") {
+        genericHit = "";
+      }
       continue;
     }
     if (a.startsWith("-") && genericValueFlags.has(a)) {
