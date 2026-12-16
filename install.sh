@@ -23,8 +23,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 DST_MOD="$HOME_DIR/mods/folio"
 MARKER="$DST_MOD/.herdr-folio"
 
-if [ -e "$DST_MOD" ] && [ ! -f "$MARKER" ] && [ "$FORCE" -ne 1 ]; then
-  echo "Error: Refusing to overwrite existing '$DST_MOD' (missing .herdr-folio marker). Re-run with --force to overwrite." >&2
+if { [ -e "$DST_MOD" ] || [ -L "$DST_MOD" ]; } && { [ -L "$DST_MOD" ] || [ ! -f "$MARKER" ]; } && [ "$FORCE" -ne 1 ]; then
+  echo "Error: Refusing to overwrite existing '$DST_MOD' (symlink or missing .herdr-folio marker). Re-run with --force to overwrite." >&2
   exit 1
 fi
 
@@ -47,18 +47,45 @@ done
 KEYS_FILE="$HOME_DIR/keys.json"
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$KEYS_FILE" <<'PY'
-import json, os, stat, sys
+import errno, json, os, stat, subprocess, sys
 
 p = sys.argv[1]
 target_p = os.path.realpath(p) if os.path.islink(p) else p
 parent_dir = os.path.dirname(target_p) or "."
 os.makedirs(parent_dir, exist_ok=True)
 
+UNSUPPORTED_XATTR_ERRNOS = {
+    errno.ENOTSUP,
+    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+    getattr(errno, "ENOSYS", errno.ENOTSUP),
+}
+MISSING_XATTR_ERRNOS = UNSUPPORTED_XATTR_ERRNOS | {
+    getattr(errno, "ENODATA", 61),
+    getattr(errno, "ENOATTR", getattr(errno, "ENODATA", 61)),
+}
+
+existed = os.path.exists(target_p)
 orig_mode = 0o600
+orig_xattrs = {}
 data = {"global": {}}
-if os.path.exists(target_p):
+
+if existed:
     st = os.stat(target_p)
     orig_mode = stat.S_IMODE(st.st_mode)
+    if hasattr(os, "listxattr") and hasattr(os, "getxattr"):
+        names = set()
+        try:
+            names.update(os.listxattr(target_p))
+        except OSError as exc:
+            if exc.errno not in UNSUPPORTED_XATTR_ERRNOS:
+                raise
+        names.add("system.posix_acl_access")
+        for attr in sorted(names):
+            try:
+                orig_xattrs[attr] = os.getxattr(target_p, attr)
+            except OSError as exc:
+                if exc.errno not in MISSING_XATTR_ERRNOS:
+                    raise
     with open(target_p, "r", encoding="utf-8") as fp:
         raw = fp.read().strip()
         if raw:
@@ -80,13 +107,27 @@ for k, v in [("alt-`", "mod.open:folio"), ("ctrl-shift-y", "mod.open:folio"), ("
 
 tmp = os.path.join(parent_dir, f".{os.path.basename(target_p)}.tmp.{os.getpid()}")
 try:
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # Create tmp exclusively as 0600 first so it is never world-readable even momentarily
+    init_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(init_fd)
+
+    # Clone platform permissions & ACLs (POSIX/NFSv4 on Linux, extended ACLs on macOS); fail closed on error
+    if existed:
+        subprocess.run(["cp", "-p", target_p, tmp], check=True)
+
+    fd = os.open(tmp, os.O_WRONLY | os.O_TRUNC)
     os.fchmod(fd, orig_mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fp:
         json.dump(data, fp, indent=2, ensure_ascii=False)
         fp.write("\n")
         fp.flush()
         os.fsync(fp.fileno())
+
+    # Restore all extended attributes (including system.posix_acl_access after fchmod so ACL mask stays intact)
+    if orig_xattrs:
+        for attr, val in orig_xattrs.items():
+            os.setxattr(tmp, attr, val)
+
     os.replace(tmp, target_p)
 finally:
     if os.path.exists(tmp):

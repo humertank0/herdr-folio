@@ -9,8 +9,12 @@ $modsDir = Join-Path $HomeDir "mods"
 $dstMod = Join-Path $modsDir "folio"
 $markerPath = Join-Path $dstMod ".herdr-folio"
 
-if ((Test-Path -LiteralPath $dstMod) -and -not (Test-Path -LiteralPath $markerPath) -and -not $Force) {
-    throw "Refusing to overwrite existing directory '$dstMod' because it lacks the '.herdr-folio' ownership marker. Pass -Force if you want to overwrite it."
+if (Test-Path -LiteralPath $dstMod) {
+    $dstItem = Get-Item -LiteralPath $dstMod -Force
+    $isReparse = ($dstItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+    if (($isReparse -or -not (Test-Path -LiteralPath $markerPath)) -and -not $Force) {
+        throw "Refusing to overwrite existing '$dstMod' (reparse point or missing '.herdr-folio' ownership marker). Pass -Force if you want to overwrite it."
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $dstMod | Out-Null
@@ -30,9 +34,14 @@ foreach ($fileName in @("mod.json", "main.js", ".herdr-folio")) {
 }
 
 $keysPath = Join-Path $HomeDir "keys.json"
+$keysExisted = Test-Path -LiteralPath $keysPath
 $existingAcl = $null
-if (Test-Path -LiteralPath $keysPath) {
-    try { $existingAcl = Get-Acl -LiteralPath $keysPath } catch { $existingAcl = $null }
+if ($keysExisted) {
+    # Fail closed if reading existing NTFS ACL fails (never replace keys.json with weakened permissions)
+    $existingAcl = Get-Acl -LiteralPath $keysPath
+    if ($null -eq $existingAcl) {
+        throw "Failed to read NTFS ACL from '$keysPath'; aborting to preserve existing file permissions."
+    }
     $rawKeys = Get-Content -LiteralPath $keysPath -Raw -Encoding UTF8
     $keys = if ([string]::IsNullOrWhiteSpace($rawKeys)) { @{ global = @{} } } else { $rawKeys | ConvertFrom-Json -AsHashtable }
 } else {
@@ -62,8 +71,9 @@ $json = ($keys | ConvertTo-Json -Depth 10) + "`n"
 $keysTmp = "$keysPath.tmp.$PID"
 try {
     [System.IO.File]::WriteAllText($keysTmp, $json, [System.Text.UTF8Encoding]::new($false))
-    if ($null -ne $existingAcl) {
-        try { Set-Acl -LiteralPath $keysTmp -AclObject $existingAcl } catch {}
+    if ($keysExisted) {
+        # Fail closed: if applying the original NTFS ACL throws, jump to finally and leave keys.json untouched
+        Set-Acl -LiteralPath $keysTmp -AclObject $existingAcl
     }
     [System.IO.File]::Move($keysTmp, $keysPath, $true)
 } finally {

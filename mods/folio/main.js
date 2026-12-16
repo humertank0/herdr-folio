@@ -129,7 +129,7 @@ const I18N = {
     offline: (m) => `Machine "${m}" is currently unreachable. Switch to Clipboard mode or reconnect.`,
     notAgent: "The focused pane is not a supported coding agent (agy, claude, codex, pi, omp). Switch to Terminal or Clipboard mode.",
     noCwdMatch: (a) => `No ${a.toUpperCase()} transcript matched this pane's exact working folder. Switch to Terminal or Clipboard mode.`,
-    ambiguousTitle: (a) => `Multiple (or unconfirmed) ${a.toUpperCase()} sessions exist in this folder. Pick the session ID for this terminal:`,
+    ambiguousTitle: (a) => `Cannot verify ${a.toUpperCase()} session ID automatically. Pick the session for this terminal:`,
     switchSession: (shortId) => `#${shortId} ▾`,
     cancelPick: "Cancel",
     sessionBoundEmpty: (shortId) => `Bound to session #${shortId} — no assistant replies recorded in this session yet.`,
@@ -137,6 +137,7 @@ const I18N = {
     noCodeInTurn: "No fenced code blocks in this reply (use ◀ Prev to check earlier replies).",
     truncatedNotice: "\n\n*(Note: Very long output was truncated at 80,000 chars to keep rendering fast.)*",
     cardTruncBanner: (shown, total) => `⚠ Preview capped at ${shown} of ${total} lines (4,000 chars/line max) to keep UI responsive.`,
+    cardFoldedBanner: (total) => `⚠ Page preview reached the 800-line limit; this ${total}-line block is folded to keep UI responsive.`,
     rawTruncBanner: "⚠ Input exceeded 80,000 characters and was truncated to keep UI responsive.",
     empty: "Nothing to show yet.",
     hint: "Click Copy (or press 1-9) to copy unwrapped code · [ / ] switches turns · r refreshes",
@@ -172,7 +173,7 @@ const I18N = {
     offline: (m) => `远端机器 "${m}" 当前未连接或不可达，可切换到「剪贴板」模式使用。`,
     notAgent: "当前焦点终端不是受支持的 Agent 会话（agy / claude / codex / pi / omp），已禁止跨会话读取；可切换到「终端清洗」或「剪贴板」模式。",
     noCwdMatch: (a) => `未找到与当前工作目录精确匹配的 ${a.toUpperCase()} 会话记录（绝不跨目录回退读取）；可切换到「终端清洗」或「剪贴板」模式。`,
-    ambiguousTitle: (a) => `当前目录下存在多个（或未能通过进程 ID 自动唯一确认的）${a.toUpperCase()} 会话，请点击绑定当前终端对应的会话 ID：`,
+    ambiguousTitle: (a) => `未能通过进程凭据自动确认当前终端的 ${a.toUpperCase()} 会话 ID，请点击选择要绑定的会话：`,
     switchSession: (shortId) => `#${shortId} ▾`,
     cancelPick: "取消切换",
     sessionBoundEmpty: (shortId) => `已精确绑定会话 #${shortId}，该会话目前尚无 AI 回复内容。`,
@@ -180,6 +181,7 @@ const I18N = {
     noCodeInTurn: "当前这条回复里没有代码块（可点 ◀ 旧 查看上一条回复）。",
     truncatedNotice: "\n\n*(注：单条超长内容已按 80,000 字符截断以保证流畅渲染)*",
     cardTruncBanner: (shown, total) => `⚠ 为防大文本卡顿，当前仅渲染前 ${shown} / 共 ${total} 行（单行上限 4,000 字符）。`,
+    cardFoldedBanner: (total) => `⚠ 整页代码预览已达 800 行上限，当前卡片（共 ${total} 行）已折叠以防界面卡顿。`,
     rawTruncBanner: "⚠ 输入内容超过 80,000 字符上限，已自动截断以防界面卡顿。",
     empty: "暂无内容。",
     hint: "点击右上角「复制代码」或按数字键 1-9 秒复制无折行纯净命令 · 按 [ / ] 切换历史回复 · r 刷新",
@@ -231,19 +233,17 @@ export function clampRawInput(raw) {
 }
 
 // Strict session-ID & workspace-bound Python extractor:
-// Args after `--`: <kind> <cwd> <fg_pid> <term_created_ms> <argv_hint> <pinned_id> <peer_count>
+// Args after `--`: <kind> <cwd> <fg_pid> <argv_hint> <pinned_id>
 export const PY_EXTRACTOR = `
-import sys, os, re, glob, json, sqlite3, datetime
+import sys, os, re, glob, json, stat, sqlite3, datetime
 from urllib.parse import unquote, urlparse
 
 argv = sys.argv[2:] if (len(sys.argv) > 1 and sys.argv[1] == "--") else sys.argv[1:]
-kind         = (argv[0] if len(argv) > 0 else "").strip()
-cwd          = (argv[1] if len(argv) > 1 else "").strip()
-fg_pid       = int(argv[2]) if (len(argv) > 2 and argv[2].isdigit()) else 0
-term_created = int(argv[3]) if (len(argv) > 3 and argv[3].isdigit()) else 0
-argv_hint    = (argv[4] if len(argv) > 4 else "").strip()
-pinned_id    = (argv[5] if len(argv) > 5 else "").strip()
-peer_count   = int(argv[6]) if (len(argv) > 6 and argv[6].isdigit()) else 1
+kind      = (argv[0] if len(argv) > 0 else "").strip()
+cwd       = (argv[1] if len(argv) > 1 else "").strip()
+fg_pid    = int(argv[2]) if (len(argv) > 2 and argv[2].isdigit()) else 0
+argv_hint = (argv[3] if len(argv) > 3 else "").strip()
+pinned_id = (argv[4] if len(argv) > 4 else "").strip()
 
 ALLOWED = {"agy", "claude", "codex", "pi", "omp"}
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -274,9 +274,11 @@ if not target_cwd:
     print(json.dumps({"ok": False, "reason": "invalid", "turns": [], "candidates": []}))
     sys.exit(0)
 
-def safe_under_root(candidate, root):
+def safe_under_root(candidate, root, reject_symlink=False):
     try:
-        if not os.path.exists(root) or not os.path.exists(candidate):
+        if not os.path.exists(root) or not os.path.lexists(candidate):
+            return None
+        if reject_symlink and os.path.islink(candidate):
             return None
         real_root = os.path.realpath(root)
         real_cand = os.path.realpath(candidate)
@@ -290,9 +292,11 @@ def safe_under_root(candidate, root):
     except Exception:
         return None
 
-def safe_dir_under_root(candidate, root):
+def safe_dir_under_root(candidate, root, reject_symlink=False):
     try:
-        if not os.path.exists(root) or not os.path.exists(candidate):
+        if not os.path.exists(root) or not os.path.lexists(candidate):
+            return None
+        if reject_symlink and os.path.islink(candidate):
             return None
         real_root = os.path.realpath(root)
         real_cand = os.path.realpath(candidate)
@@ -303,6 +307,21 @@ def safe_dir_under_root(candidate, root):
         if nc == nr or os.path.commonpath([nr, nc]) != nr:
             return None
         return real_cand
+    except Exception:
+        return None
+
+def read_bounded_json(path, max_bytes=16384):
+    try:
+        lst = os.lstat(path)
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            return None
+        if lst.st_size <= 0 or lst.st_size > max_bytes:
+            return None
+        with open(path, "rb") as fp:
+            raw = fp.read(max_bytes + 1)
+        if len(raw) == 0 or len(raw) > max_bytes:
+            return None
+        return json.loads(raw.decode("utf-8", errors="ignore"))
     except Exception:
         return None
 
@@ -461,15 +480,21 @@ if kind == "agy":
                 # Strict exact workspace match ONLY (no parent-dir or title-substring fallback)
                 if target_cwd not in norm_uris:
                     continue
-                p1 = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript_full.jsonl")
-                p2 = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript.jsonl")
-                if os.path.lexists(p1) and not safe_under_root(p1, brain_root):
+                # Isolate strictly to brain/<cid>/ subdirectory (blocks symlinks to another conversation inside brain/)
+                cdir = safe_dir_under_root(os.path.join(brain_root, cid), brain_root, reject_symlink=True)
+                if not cdir:
                     continue
-                if os.path.lexists(p2) and not safe_under_root(p2, brain_root):
+                logs_dir = safe_dir_under_root(os.path.join(cdir, ".system_generated", "logs"), cdir, reject_symlink=True)
+                p1 = os.path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl")
+                p2 = os.path.join(cdir, ".system_generated", "logs", "transcript.jsonl")
+                if os.path.lexists(p1) and (not logs_dir or not safe_under_root(p1, logs_dir, reject_symlink=True)):
                     continue
-                real_f = safe_under_root(p1, brain_root) or safe_under_root(p2, brain_root)
-                cdir = safe_dir_under_root(os.path.join(brain_root, cid), brain_root)
-                if not real_f and not (cdir and bool(active_flag)):
+                if os.path.lexists(p2) and (not logs_dir or not safe_under_root(p2, logs_dir, reject_symlink=True)):
+                    continue
+                real_f = (safe_under_root(p1, logs_dir, reject_symlink=True) if logs_dir else None) or (
+                    safe_under_root(p2, logs_dir, reject_symlink=True) if logs_dir else None
+                )
+                if not real_f and not bool(active_flag):
                     continue
                 mtime_ms = int(os.path.getmtime(real_f or cdir) * 1000)
                 lbl = (rtitle or "").strip() or f"Conversation {cid[:8]}"
@@ -480,7 +505,7 @@ elif kind == "codex":
     codex_root = os.path.join(home, ".codex", "sessions")
     files = sorted(glob.glob(os.path.join(codex_root, "*/*/*/*.jsonl")), key=os.path.getmtime, reverse=True)
     for f in files[:40]:
-        real_f = safe_under_root(f, codex_root)
+        real_f = safe_under_root(f, codex_root, reject_symlink=True)
         if not real_f:
             continue
         stem = os.path.splitext(os.path.basename(real_f))[0]
@@ -503,7 +528,7 @@ elif kind == "claude":
     claude_root = os.path.join(home, ".claude", "projects")
     files = sorted(glob.glob(os.path.join(claude_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
     for f in files[:40]:
-        real_f = safe_under_root(f, claude_root)
+        real_f = safe_under_root(f, claude_root, reject_symlink=True)
         if not real_f:
             continue
         stem = os.path.splitext(os.path.basename(real_f))[0]
@@ -548,7 +573,7 @@ elif kind in ("pi", "omp"):
     pi_root = os.path.join(home, sub_dir, "agent", "sessions")
     files = sorted(glob.glob(os.path.join(pi_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
     for f in files[:40]:
-        real_f = safe_under_root(f, pi_root)
+        real_f = safe_under_root(f, pi_root, reject_symlink=True)
         if not real_f:
             continue
         stem = os.path.splitext(os.path.basename(real_f))[0]
@@ -584,17 +609,13 @@ def resolve_by_pid(pid):
         return None
     if kind == "claude":
         sess_root = os.path.join(home, ".claude", "sessions")
-        pfile = safe_under_root(os.path.join(sess_root, f"{pid}.json"), sess_root)
-        if pfile:
-            try:
-                with open(pfile, "rb") as fp:
-                    o = json.loads(fp.read(16384).decode("utf-8", errors="ignore"))
-                if int(o.get("pid") or 0) == pid:
-                    hit = find_cand(str(o.get("sessionId") or "").strip())
-                    if hit:
-                        return hit
-            except Exception:
-                pass
+        pfile = safe_under_root(os.path.join(sess_root, f"{pid}.json"), sess_root, reject_symlink=True)
+        if pfile and os.path.basename(pfile) == f"{pid}.json":
+            o = read_bounded_json(pfile, 16384)
+            if isinstance(o, dict) and int(o.get("pid") or 0) == pid:
+                hit = find_cand(str(o.get("sessionId") or "").strip())
+                if hit:
+                    return hit
     if os.path.isdir(f"/proc/{pid}"):
         pids = [pid]
         try:
@@ -657,15 +678,9 @@ if not chosen and fg_pid > 0:
         bound_by = "pid"
 
 if not chosen:
-    if not candidates:
-        print(json.dumps({"ok": False, "reason": "none", "turns": [], "candidates": []}, ensure_ascii=False))
-        sys.exit(0)
-    if len(candidates) == 1 and peer_count <= 1 and (term_created <= 0 or candidates[0]["mtimeMs"] + 5000 >= term_created):
-        chosen = candidates[0]
-        bound_by = "unique"
-    else:
-        print(json.dumps({"ok": False, "reason": "ambiguous", "turns": [], "candidates": summary}, ensure_ascii=False))
-        sys.exit(0)
+    reason = "ambiguous" if candidates else "none"
+    print(json.dumps({"ok": False, "reason": reason, "turns": [], "candidates": summary if candidates else []}, ensure_ascii=False))
+    sys.exit(0)
 
 if kind == "agy":
     turns = parse_agy_turns(chosen["file"])
@@ -688,16 +703,14 @@ print(json.dumps({
 `;
 
 // Strict session-ID & workspace-bound Node.js extractor:
-// Args after `--`: <kind> <cwd> <fg_pid> <term_created_ms> <argv_hint> <pinned_id> <peer_count>
+// Args after `--`: <kind> <cwd> <fg_pid> <argv_hint> <pinned_id>
 export const NODE_EXTRACTOR = `
 const fs = require("fs"), path = require("path"), os = require("os");
-const kind        = String(process.argv[1] || "").trim();
-const cwd         = String(process.argv[2] || "").trim();
-const fgPid       = /^\\d+$/.test(String(process.argv[3] || "")) ? Number(process.argv[3]) : 0;
-const termCreated = /^\\d+$/.test(String(process.argv[4] || "")) ? Number(process.argv[4]) : 0;
-const argvHint    = String(process.argv[5] || "").trim();
-const pinnedId    = String(process.argv[6] || "").trim();
-const peerCount   = /^\\d+$/.test(String(process.argv[7] || "")) ? Number(process.argv[7]) : 1;
+const kind      = String(process.argv[1] || "").trim();
+const cwd       = String(process.argv[2] || "").trim();
+const fgPid     = /^\\d+$/.test(String(process.argv[3] || "")) ? Number(process.argv[3]) : 0;
+const argvHint  = String(process.argv[4] || "").trim();
+const pinnedId  = String(process.argv[5] || "").trim();
 
 const ALLOWED = new Set(["agy", "claude", "codex", "pi", "omp"]);
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -730,9 +743,11 @@ if (!targetCwd) {
   process.exit(0);
 }
 
-function safeUnderRoot(candidate, root, wantDir = false) {
+function safeUnderRoot(candidate, root, wantDir = false, rejectSymlink = false) {
   try {
-    if (!fs.existsSync(root) || !fs.existsSync(candidate)) return null;
+    if (!fs.existsSync(root)) return null;
+    const lst = fs.lstatSync(candidate);
+    if (rejectSymlink && lst.isSymbolicLink()) return null;
     const realRoot = fs.realpathSync(root);
     const realCand = fs.realpathSync(candidate);
     const st = fs.statSync(realCand);
@@ -744,6 +759,25 @@ function safeUnderRoot(candidate, root, wantDir = false) {
     return realCand;
   } catch {
     return null;
+  }
+}
+
+function readBoundedJson(file, maxBytes = 16384) {
+  let fd = null;
+  try {
+    const lst = fs.lstatSync(file);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0 || lst.size > maxBytes) return null;
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(Math.min(lst.size, maxBytes));
+    const got = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (got <= 0) return null;
+    return JSON.parse(buf.subarray(0, got).toString("utf8"));
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
 }
 
@@ -902,17 +936,20 @@ if (kind === "agy") {
         const normUris = uris.map(normPath).filter(Boolean);
         // Strict exact workspace match ONLY (no parent-dir or title-substring fallback)
         if (!normUris.includes(targetCwd)) continue;
-        const p1 = path.join(brainDir, cid, ".system_generated", "logs", "transcript_full.jsonl");
-        const p2 = path.join(brainDir, cid, ".system_generated", "logs", "transcript.jsonl");
+        // Isolate strictly to brain/<cid>/ subdirectory (blocks symlinks to another conversation inside brain/)
+        const cdir = safeUnderRoot(path.join(brainDir, cid), brainDir, true, true);
+        if (!cdir) continue;
+        const logsDir = safeUnderRoot(path.join(cdir, ".system_generated", "logs"), cdir, true, true);
+        const p1 = path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl");
+        const p2 = path.join(cdir, ".system_generated", "logs", "transcript.jsonl");
         let p1Exists = false, p2Exists = false;
         try { fs.lstatSync(p1); p1Exists = true; } catch {}
         try { fs.lstatSync(p2); p2Exists = true; } catch {}
-        const f1 = p1Exists ? safeUnderRoot(p1, brainDir) : null;
-        const f2 = p2Exists ? safeUnderRoot(p2, brainDir) : null;
+        const f1 = (p1Exists && logsDir) ? safeUnderRoot(p1, logsDir, false, true) : null;
+        const f2 = (p2Exists && logsDir) ? safeUnderRoot(p2, logsDir, false, true) : null;
         if ((p1Exists && !f1) || (p2Exists && !f2)) continue;
         const realF = f1 || f2;
-        const cdir = safeUnderRoot(path.join(brainDir, cid), brainDir, true);
-        if (!realF && !(cdir && Boolean(r.not_fully_idle))) continue;
+        if (!realF && !Boolean(r.not_fully_idle)) continue;
         const mtimeMs = Math.trunc(fs.statSync(realF || cdir).mtimeMs);
         const lbl = String(r.title || "").trim() || ("Conversation " + cid.slice(0, 8));
         candidates.push({ id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) });
@@ -923,7 +960,7 @@ if (kind === "agy") {
   const codexRoot = path.join(home, ".codex", "sessions");
   const files = walk(codexRoot, 4, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
   for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, codexRoot);
+    const realF = safeUnderRoot(c.full, codexRoot, false, true);
     if (!realF) continue;
     const stem = path.basename(realF, ".jsonl");
     let matched = false;
@@ -947,7 +984,7 @@ if (kind === "agy") {
   const claudeRoot = path.join(home, ".claude", "projects");
   const files = walk(claudeRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
   for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, claudeRoot);
+    const realF = safeUnderRoot(c.full, claudeRoot, false, true);
     if (!realF) continue;
     const stem = path.basename(realF, ".jsonl");
     let matched = false;
@@ -989,7 +1026,7 @@ if (kind === "agy") {
   const piRoot = path.join(home, subDir, "agent", "sessions");
   const files = walk(piRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
   for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, piRoot);
+    const realF = safeUnderRoot(c.full, piRoot, false, true);
     if (!realF) continue;
     const stem = path.basename(realF, ".jsonl");
     let matched = false;
@@ -1025,16 +1062,14 @@ function resolveByPid(pid) {
   if (pid <= 0) return null;
   if (kind === "claude") {
     const sessRoot = path.join(home, ".claude", "sessions");
-    const pfile = safeUnderRoot(path.join(sessRoot, String(pid) + ".json"), sessRoot);
-    if (pfile) {
-      try {
-        const raw = fs.readFileSync(pfile, "utf8").slice(0, 16384);
-        const o = JSON.parse(raw);
-        if (Number(o.pid || 0) === pid) {
-          const hit = findCand(String(o.sessionId || "").trim());
-          if (hit) return hit;
-        }
-      } catch {}
+    const expectedName = String(pid) + ".json";
+    const pfile = safeUnderRoot(path.join(sessRoot, expectedName), sessRoot, false, true);
+    if (pfile && path.basename(pfile) === expectedName) {
+      const o = readBoundedJson(pfile, 16384);
+      if (o && typeof o === "object" && Number(o.pid || 0) === pid) {
+        const hit = findCand(String(o.sessionId || "").trim());
+        if (hit) return hit;
+      }
     }
   }
   if (!isWin && fs.existsSync("/proc/" + pid)) {
@@ -1101,17 +1136,9 @@ if (!chosen && fgPid > 0) {
 }
 
 if (!chosen) {
-  if (candidates.length === 0) {
-    process.stdout.write(JSON.stringify({ ok: false, reason: "none", turns: [], candidates: [] }));
-    process.exit(0);
-  }
-  if (candidates.length === 1 && peerCount <= 1 && (termCreated <= 0 || candidates[0].mtimeMs + 5000 >= termCreated)) {
-    chosen = candidates[0];
-    boundBy = "unique";
-  } else {
-    process.stdout.write(JSON.stringify({ ok: false, reason: "ambiguous", turns: [], candidates: summary }));
-    process.exit(0);
-  }
+  const reason = candidates.length > 0 ? "ambiguous" : "none";
+  process.stdout.write(JSON.stringify({ ok: false, reason, turns: [], candidates: candidates.length > 0 ? summary : [] }));
+  process.exit(0);
 }
 
 const turns = kind === "agy"
@@ -1206,6 +1233,35 @@ export function splitMarkdown(md, truncatedNotice = "") {
   return segments;
 }
 
+export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
+  const cleanCode = sanitizeText(rawCode).replace(/\s+$/, "");
+  const allLines = cleanCode ? cleanCode.split("\n") : [];
+  const totalLines = allLines.length;
+  const capLines = Math.max(0, Math.min(MAX_CODE_CARD_LINES, Math.trunc(Number(lineLimit) || 0)));
+
+  let lineCharClipped = false;
+  const shownLines = allLines.slice(0, capLines).map((line) => {
+    if (line.length > MAX_CODE_LINE_CHARS) {
+      lineCharClipped = true;
+      return line.slice(0, MAX_CODE_LINE_CHARS);
+    }
+    return line;
+  });
+  const shownCode = shownLines.join("\n");
+  const isFolded = totalLines > 0 && shownLines.length === 0;
+  const isCardTruncated = isFolded || totalLines > shownLines.length || lineCharClipped || Boolean(rawTruncated);
+  return {
+    cleanCode,
+    totalLines,
+    shownLines,
+    shownCode,
+    usedLines: shownLines.length,
+    lineCharClipped,
+    isFolded,
+    isCardTruncated,
+  };
+}
+
 export function cleanTerminalText(raw) {
   const lines = sanitizeText(raw)
     .split("\n")
@@ -1228,14 +1284,19 @@ export default class FolioReader extends View {
     this.reqSeq = 0;
     this.closed = false;
     this.activePaneIdentity = "";
+    this.activeProcSig = "";
+    this.procWatchRunning = false;
+    this.procWatchInFlight = false;
     this.lastTargetKey = "";
     this.pendingReactiveKey = "";
     this.currentBindSlot = "";
+    this.currentBindPersistable = false;
     this.sessionId = "";
     this.boundBy = "";
     this.sessionCandidates = [];
     this.pickingSession = false;
     this.pinnedSessions = this.loadPinnedSessions();
+    this.ephemeralPins = new Map();
     this.handle = cx.focus_handle();
 
     if (checking()) return;
@@ -1244,6 +1305,7 @@ export default class FolioReader extends View {
       this.handle.focus();
     }
     this.refresh(cx, true);
+    this.ensureProcessWatch(cx);
   }
 
   async close() {
@@ -1365,13 +1427,72 @@ export default class FolioReader extends View {
     return Boolean(m && m.layout === "unavailable");
   }
 
+  ensureProcessWatch(cx) {
+    if (checking() || this.closed || this.procWatchRunning) return;
+    this.procWatchRunning = true;
+    const step = (cxTimer) => {
+      if (this.closed || checking() || window()?.visible === false) {
+        this.procWatchRunning = false;
+        return;
+      }
+      cxTimer.timer.after(2000, (cxNext) => {
+        if (this.closed || checking() || window()?.visible === false) {
+          this.procWatchRunning = false;
+          return;
+        }
+        if (
+          !this.loading &&
+          !this.procWatchInFlight &&
+          this.mode !== "clipboard" &&
+          this.mode !== "terminal"
+        ) {
+          const target = this.resolveTarget();
+          if (target.terminal && target.agentKind && !this.isMachineUnavailable(target.machine)) {
+            this.procWatchInFlight = true;
+            cxNext.spawn(async (cxAsync) => {
+              try {
+                const pInfo = await this.inspectTerminalProcess(target.terminal);
+                if (this.closed || this.loading) return;
+                const sig = this.buildProcSig(target, pInfo);
+                if (this.activeProcSig && sig !== this.activeProcSig) {
+                  this.turns = [];
+                  this.turnIdx = 0;
+                  this.copiedKey = null;
+                  this.sessionId = "";
+                  this.boundBy = "";
+                  this.pickingSession = false;
+                  this.activeProcSig = sig;
+                  cxAsync.notify();
+                  this.refresh(cxAsync, true);
+                }
+              } finally {
+                this.procWatchInFlight = false;
+              }
+            });
+          }
+        }
+        step(cxNext);
+      });
+    };
+    step(cx);
+  }
+
+  buildProcSig(target, procInfo) {
+    const effCwd = normPathKey(procInfo.fgCwd || target.cwd);
+    return `${target.machine ?? "local"}|${target.terminal ?? ""}|fg:${procInfo.fgPid}:${procInfo.fgName}|root:${procInfo.rootPid}|c:${procInfo.termCreatedMs}|h:${procInfo.argvHint}|d:${effCwd}`;
+  }
+
   async inspectTerminalProcess(terminalAddr) {
-    if (!terminalAddr) return { fgPid: 0, termCreatedMs: 0, argvHint: "", fgCwd: "" };
+    if (!terminalAddr) {
+      return { fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
+    }
     try {
       const r = await hc(["get", "--json", terminalAddr]);
       if (r?.code === 0 && r.stdout) {
         const info = JSON.parse(r.stdout);
-        const fgPid = Number(info?.foreground?.pid || info?.pid || 0);
+        const fgPid = Number(info?.foreground?.pid || 0);
+        const rootPid = Number(info?.pid || 0);
+        const fgName = String(info?.foreground?.name || "");
         const termCreatedMs = Number(info?.created_ms || 0);
         const fgArgv = Array.isArray(info?.foreground?.argv)
           ? info.foreground.argv
@@ -1382,13 +1503,15 @@ export default class FolioReader extends View {
         const fgCwd = String(info?.foreground?.cwd || info?.cwd || "");
         return {
           fgPid: Number.isFinite(fgPid) && fgPid > 0 ? Math.trunc(fgPid) : 0,
+          rootPid: Number.isFinite(rootPid) && rootPid > 0 ? Math.trunc(rootPid) : 0,
+          fgName,
           termCreatedMs: Number.isFinite(termCreatedMs) && termCreatedMs > 0 ? Math.trunc(termCreatedMs) : 0,
           argvHint,
           fgCwd,
         };
       }
     } catch {}
-    return { fgPid: 0, termCreatedMs: 0, argvHint: "", fgCwd: "" };
+    return { fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
   }
 
   async runExtractor(target, procInfo, pinnedId) {
@@ -1399,15 +1522,8 @@ export default class FolioReader extends View {
     }
     const safePin = pinnedId && SAFE_SESSION_ID_RE.test(pinnedId) ? pinnedId : "";
     const safeHint = procInfo.argvHint && SAFE_SESSION_ID_RE.test(procInfo.argvHint) ? procInfo.argvHint : "";
-    const posArgs = [
-      kind,
-      effectiveCwd,
-      String(procInfo.fgPid || 0),
-      String(procInfo.termCreatedMs || 0),
-      safeHint,
-      safePin,
-      String(target.peerCount || 1),
-    ];
+    const effectivePid = procInfo.fgPid || procInfo.rootPid || 0;
+    const posArgs = [kind, effectiveCwd, String(effectivePid), safeHint, safePin];
 
     const opts = target.machine ? { on: target.machine, timeout: 8000 } : { timeout: 8000 };
     const pyArgs = ["-c", PY_EXTRACTOR, "--", ...posArgs];
@@ -1449,6 +1565,8 @@ export default class FolioReader extends View {
       this.sessionCandidates = [];
       this.pickingSession = false;
       this.currentBindSlot = "";
+      this.currentBindPersistable = false;
+      this.activeProcSig = "";
     }
     this.activePaneIdentity = paneIdentity;
   }
@@ -1458,7 +1576,7 @@ export default class FolioReader extends View {
     const L = this.L();
     const target = this.resolveTarget();
     const paneIdentity = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
-    const nextKey = `${paneIdentity}|${target.status}|${target.seq}|${target.peerCount}`;
+    const nextKey = `${paneIdentity}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
     this.lastTargetKey = nextKey;
     this.pendingReactiveKey = nextKey;
 
@@ -1539,10 +1657,23 @@ export default class FolioReader extends View {
         } else {
           const procInfo = await this.inspectTerminalProcess(target.terminal);
           if (this.closed || myReq !== this.reqSeq) return;
+          const procSig = this.buildProcSig(target, procInfo);
+          if (this.activeProcSig && this.activeProcSig !== procSig) {
+            this.turns = [];
+            this.turnIdx = 0;
+            this.copiedKey = null;
+            this.sessionId = "";
+            this.boundBy = "";
+            this.pickingSession = false;
+          }
+          this.activeProcSig = procSig;
+
           const effectiveCwd = procInfo.fgCwd || target.cwd;
-          const bindSlot = `${target.machine ?? "local"}|${target.terminal ?? ""}|${procInfo.fgPid || procInfo.termCreatedMs || 0}|${target.agentKind}|${normPathKey(effectiveCwd)}`;
+          const persistable = procInfo.fgPid > 0;
+          const bindSlot = persistable
+            ? `${target.machine ?? "local"}|${target.terminal ?? ""}|fgpid:${procInfo.fgPid}|${target.agentKind}|${normPathKey(effectiveCwd)}`
+            : `${target.machine ?? "local"}|${target.terminal ?? ""}|ephem:${procInfo.rootPid}:${procInfo.termCreatedMs}|${target.agentKind}|${normPathKey(effectiveCwd)}`;
           if (this.currentBindSlot && this.currentBindSlot !== bindSlot) {
-            // Foreground PID inside the same terminal changed (e.g. user exited and started a fresh session)
             this.turns = [];
             this.turnIdx = 0;
             this.sessionId = "";
@@ -1550,7 +1681,14 @@ export default class FolioReader extends View {
             this.pickingSession = false;
           }
           this.currentBindSlot = bindSlot;
-          const pinnedId = this.pinnedSessions.get(bindSlot) || "";
+          this.currentBindPersistable = persistable;
+          const pinnedId = persistable
+            ? this.pinnedSessions.get(bindSlot) || ""
+            : this.ephemeralPins.get(bindSlot) || "";
+
+          const syncKey = `${paneIdentity}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
+          this.lastTargetKey = syncKey;
+          this.pendingReactiveKey = syncKey;
 
           const parsed = await this.runExtractor(target, procInfo, pinnedId);
           if (this.closed || myReq !== this.reqSeq) return;
@@ -1607,7 +1745,11 @@ export default class FolioReader extends View {
 
   bindCandidateSession(cx, candId) {
     if (!this.currentBindSlot || !SAFE_SESSION_ID_RE.test(candId)) return;
-    this.savePinnedSession(this.currentBindSlot, candId);
+    if (this.currentBindPersistable) {
+      this.savePinnedSession(this.currentBindSlot, candId);
+    } else {
+      this.ephemeralPins.set(this.currentBindSlot, candId);
+    }
     this.pickingSession = false;
     this.turns = [];
     this.turnIdx = 0;
@@ -1740,27 +1882,23 @@ export default class FolioReader extends View {
     const copiedFull = this.copiedKey === keyFull;
     const copiedOne = this.copiedKey === keyOneLine;
 
-    const cleanCode = sanitizeText(seg.code).replace(/\s+$/, "");
-    const allLines = cleanCode ? cleanCode.split("\n") : [""];
-    const totalLines = cleanCode ? allLines.length : 0;
-    const capLines = Math.max(1, Math.min(MAX_CODE_CARD_LINES, lineLimit));
-
-    let lineCharClipped = false;
-    const shownLines = allLines.slice(0, capLines).map((line) => {
-      if (line.length > MAX_CODE_LINE_CHARS) {
-        lineCharClipped = true;
-        return line.slice(0, MAX_CODE_LINE_CHARS);
-      }
-      return line;
-    });
-    const shownCode = cleanCode ? shownLines.join("\n") : "";
-    const isCardTruncated = allLines.length > shownLines.length || lineCharClipped || Boolean(seg.rawTruncated);
+    const plan = planCodeCardPreview(seg.code, lineLimit, Boolean(seg.rawTruncated));
+    const {
+      cleanCode,
+      totalLines,
+      shownLines,
+      shownCode,
+      usedLines,
+      lineCharClipped,
+      isFolded,
+      isCardTruncated,
+    } = plan;
 
     const hasContinuation = !isCardTruncated && /\\\s*\n|`\s*\n/.test(shownCode);
     const doneTint = withAlpha(t.done, "28", t.selected);
 
     return {
-      usedLines: shownLines.length,
+      usedLines,
       shownCode,
       element: v_flex()
         .id(`card-${keyMain}`)
@@ -1846,53 +1984,57 @@ export default class FolioReader extends View {
                       .child(copiedFull ? L.copiedFull : L.copyFull(totalLines))
                   )
                 )
-                .child(
-                  h_flex()
-                    .id(`btn-copy-${keyMain}`)
-                    .h(23)
-                    .px(10)
-                    .rounded(5)
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(12)
-                    .font_medium()
-                    .bg(copied ? doneTint : t.hover)
-                    .border(1)
-                    .border_color(copied ? t.done : t.border)
-                    .text_color(copied ? t.done : t.foreground)
-                    .hover((s) => s.bg(t.selected))
-                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => this.copyText(cx, keyMain, shownCode))
-                    .child(
-                      isCardTruncated
-                        ? copied
-                          ? L.copiedShown
-                          : L.copyShown
-                        : copied
-                        ? L.copied
-                        : L.copy
-                    )
+                .when(!isFolded, (el) =>
+                  el.child(
+                    h_flex()
+                      .id(`btn-copy-${keyMain}`)
+                      .h(23)
+                      .px(10)
+                      .rounded(5)
+                      .items_center()
+                      .cursor_pointer()
+                      .text_size(12)
+                      .font_medium()
+                      .bg(copied ? doneTint : t.hover)
+                      .border(1)
+                      .border_color(copied ? t.done : t.border)
+                      .text_color(copied ? t.done : t.foreground)
+                      .hover((s) => s.bg(t.selected))
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click((_e, cx) => this.copyText(cx, keyMain, shownCode))
+                      .child(
+                        isCardTruncated
+                          ? copied
+                            ? L.copiedShown
+                            : L.copyShown
+                          : copied
+                          ? L.copied
+                          : L.copy
+                      )
+                  )
                 )
             )
         )
-        .child(
-          v_flex()
-            .id(`code-body-${keyMain}`)
-            .w_full()
-            .overflow_x_scrollbar()
-            .px(14)
-            .py(10)
-            .gap(2)
-            .font_family(monoFont)
-            .text_size(12.8)
-            .text_color(t.foreground)
-            .children(
-              shownLines.map((line) =>
-                div()
-                  .whitespace_nowrap()
-                  .child(line.length > 0 ? line.replace(/\t/g, "    ") : " ")
+        .when(!isFolded, (el) =>
+          el.child(
+            v_flex()
+              .id(`code-body-${keyMain}`)
+              .w_full()
+              .overflow_x_scrollbar()
+              .px(14)
+              .py(10)
+              .gap(2)
+              .font_family(monoFont)
+              .text_size(12.8)
+              .text_color(t.foreground)
+              .children(
+                shownLines.map((line) =>
+                  div()
+                    .whitespace_nowrap()
+                    .child(line.length > 0 ? line.replace(/\t/g, "    ") : " ")
+                )
               )
-            )
+          )
         )
         .when(isCardTruncated, (el) =>
           el.child(
@@ -1900,12 +2042,14 @@ export default class FolioReader extends View {
               .px(12)
               .py(6)
               .bg(t.surface ?? t.chrome)
-              .border_t(1)
+              .border_t(isFolded ? 0 : 1)
               .border_color(t.border)
               .text_size(11)
               .text_color(t.muted)
               .child(
-                seg.rawTruncated && allLines.length <= shownLines.length && !lineCharClipped
+                isFolded
+                  ? L.cardFoldedBanner(totalLines)
+                  : seg.rawTruncated && totalLines <= shownLines.length && !lineCharClipped
                   ? L.rawTruncBanner
                   : L.cardTruncBanner(shownLines.length, totalLines)
               )
@@ -1922,28 +2066,34 @@ export default class FolioReader extends View {
     const isOverlay = Boolean(ov);
 
     let liveAgentKind = "";
-    if (!checking() && !this.closed && window()?.visible !== false && this.mode !== "clipboard") {
-      const target = this.resolveTarget();
-      liveAgentKind = target.agentKind;
-      const paneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
-      if (this.activePaneIdentity && paneId !== this.activePaneIdentity) {
-        this.turns = [];
-        this.turnIdx = 0;
-        this.copiedKey = null;
-        this.error = null;
-        this.sessionId = "";
-        this.sessionCandidates = [];
-        this.pickingSession = false;
+    if (!checking() && !this.closed && window()?.visible !== false) {
+      if (!this.procWatchRunning) {
+        this.ensureProcessWatch(cx);
       }
-      const liveKey = `${paneId}|${target.status}|${target.seq}|${target.peerCount}`;
-      if (this.lastTargetKey && liveKey !== this.lastTargetKey && liveKey !== this.pendingReactiveKey) {
-        this.pendingReactiveKey = liveKey;
-        const immediate = paneId !== this.activePaneIdentity;
-        cx.timer.after(immediate ? 20 : 280, (cx2) => {
-          if (!this.closed && this.pendingReactiveKey === liveKey && liveKey !== this.lastTargetKey) {
-            this.refresh(cx2, immediate);
-          }
-        });
+      if (this.mode !== "clipboard") {
+        const target = this.resolveTarget();
+        liveAgentKind = target.agentKind;
+        const paneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
+        if (this.activePaneIdentity && paneId !== this.activePaneIdentity) {
+          this.turns = [];
+          this.turnIdx = 0;
+          this.copiedKey = null;
+          this.error = null;
+          this.sessionId = "";
+          this.sessionCandidates = [];
+          this.pickingSession = false;
+          this.activeProcSig = "";
+        }
+        const liveKey = `${paneId}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
+        if (this.lastTargetKey && liveKey !== this.lastTargetKey && liveKey !== this.pendingReactiveKey) {
+          this.pendingReactiveKey = liveKey;
+          const immediate = paneId !== this.activePaneIdentity;
+          cx.timer.after(immediate ? 20 : 280, (cx2) => {
+            if (!this.closed && this.pendingReactiveKey === liveKey && liveKey !== this.lastTargetKey) {
+              this.refresh(cx2, immediate);
+            }
+          });
+        }
       }
     }
 
@@ -1957,14 +2107,16 @@ export default class FolioReader extends View {
     const visibleSegments = this.mode === "codes" ? codeSegments : segments;
     const turnKey = `t${this.turnIdx}-r${this.rev}`;
 
-    // Pre-build bounded segment views and keep exact hotkey `shownCode` map so 1-9 copies the exact displayed code
+    // Strict 800-line total budget across all rendered code cards (never exceeds MAX_TOTAL_CODE_LINES)
     let remainingLines = MAX_TOTAL_CODE_LINES;
     const hotkeyShownCodes = new Map();
     const renderedSegmentNodes = visibleSegments.map((seg, idx) => {
       if (seg.kind === "code") {
-        const built = this.renderCodeCard(t, seg, turnKey, monoFont, Math.max(20, remainingLines));
-        remainingLines = Math.max(20, remainingLines - built.usedLines);
-        hotkeyShownCodes.set(seg.index, built.shownCode);
+        const built = this.renderCodeCard(t, seg, turnKey, monoFont, remainingLines);
+        remainingLines = Math.max(0, remainingLines - built.usedLines);
+        if (built.usedLines > 0) {
+          hotkeyShownCodes.set(seg.index, built.shownCode);
+        }
         return built.element;
       }
       return div()
@@ -1981,7 +2133,7 @@ export default class FolioReader extends View {
       this.mode !== "clipboard" &&
       this.mode !== "terminal" &&
       Boolean(this.sessionId) &&
-      this.sessionCandidates.length > 1;
+      (this.sessionCandidates.length > 1 || this.boundBy === "user");
 
     return v_flex()
       .id("folio-reader-root")
@@ -1994,9 +2146,8 @@ export default class FolioReader extends View {
         if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.platform) {
           if (/^[1-9]$/.test(e.key)) {
             const targetSeg = codeSegments[Number(e.key) - 1];
-            if (targetSeg) {
-              const exactDisplayed = hotkeyShownCodes.get(targetSeg.index) ?? targetSeg.code;
-              this.copyText(cx2, `${turnKey}-code-${targetSeg.index}`, exactDisplayed);
+            if (targetSeg && hotkeyShownCodes.has(targetSeg.index)) {
+              this.copyText(cx2, `${turnKey}-code-${targetSeg.index}`, hotkeyShownCodes.get(targetSeg.index));
               return;
             }
           }
