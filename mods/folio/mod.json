@@ -1,0 +1,24 @@
+{
+  "place": "none",
+  "title": "Folio",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "width": 880,
+    "height": 0.84
+  },
+  "palette": [
+    {
+      "title": "Folio: Open Markdown & Code Reader",
+      "command": "mod.open",
+      "args": { "name": "folio" },
+      "words": "folio copy code bash markdown obsidian reader"
+    },
+    {
+      "title": "Folio: Split Right Beside Terminal",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "folio" },
+      "words": "folio copy code bash markdown obsidian split"
+    }
+  ]
+}

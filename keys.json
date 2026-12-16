@@ -1,0 +1,6 @@
+{
+  "global": {
+    "alt-`": "mod.open:folio",
+    "ctrl-shift-y": "mod.open:folio"
+  }
+}
