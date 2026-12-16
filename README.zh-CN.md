@@ -97,6 +97,13 @@ sh ./herdr-folio/install.sh
 
 > **避坑提示（Windows 用户）：** 尽量不要绑 `ctrl-alt-<字母>`（例如 `ctrl-alt-c`）——Windows 在部分输入法/键盘布局下会把 `Ctrl+Alt` 当作 `AltGr` 处理，而且微信/QQ/词典/截图/远程控制等后台软件极爱全局抢占 `Ctrl+Alt` 组合键。优先选 `ctrl-shift-*`、`f9`/`f10` 或 `alt-*`。
 
+## 安全与隐私设计
+
+- **零网络请求**：Folio 纯本地运行，不发起任何联网请求或遥测。
+- **防参数注入与严格会话隔离**：终端上报的 `app` 标识先经固定白名单（`agy` / `claude` / `codex` / `pi` / `omp`）映射，并在调用 `node` / `python3` 时强制加 `--` 终止选项解析；日志提取严格校验当前窗格的工作目录（`cwd`）归属，绝不跨项目回退串读，且切换终端瞬间立即清空旧会话内容。
+- **所见即所得纯文本代码卡片**：代码块采用纯文本等宽视图逐行渲染（不走二次 Markdown 围栏解析），彻底杜绝代码块内含任意长度反引号导致的渲染逃逸与显示/复制不一致。
+- **防误覆盖与原子化安装**：`install.ps1` 与 `install.sh` 会校验 `.herdr-folio` 归属标记防止误覆盖同名插件（需强制覆盖可传 `-Force` / `--force`），且 `keys.json` 采用同目录临时文件 + 原子替换写入，避免中断损坏配置。
+
 ## 卸载
 
 直接删除 `~/.config/herdr-app/mods/folio` 文件夹，并删掉 `~/.config/herdr-app/keys.json` 中的 `"mod.open:folio"` 两行即可，零残留。

@@ -1,32 +1,70 @@
 param(
-    [string]$HomeDir = $(if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME ".config\herdr-app" })
+    [string]$HomeDir = $(if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME ".config\herdr-app" }),
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$dstMod = Join-Path $HomeDir "mods\folio"
+$modsDir = Join-Path $HomeDir "mods"
+$dstMod = Join-Path $modsDir "folio"
+$markerPath = Join-Path $dstMod ".herdr-folio"
+
+if ((Test-Path -LiteralPath $dstMod) -and -not (Test-Path -LiteralPath $markerPath) -and -not $Force) {
+    throw "Refusing to overwrite existing directory '$dstMod' because it lacks the '.herdr-folio' ownership marker. Pass -Force if you want to overwrite it."
+}
 
 New-Item -ItemType Directory -Force -Path $dstMod | Out-Null
-Copy-Item -Force (Join-Path $here "mods\folio\mod.json") $dstMod
-Copy-Item -Force (Join-Path $here "mods\folio\main.js") $dstMod
 
-$keysPath = Join-Path $HomeDir "keys.json"
-if (Test-Path $keysPath) {
-    $keys = Get-Content $keysPath -Raw | ConvertFrom-Json -AsHashtable
-} else {
-    $keys = @{ global = @{} }
-}
-if (-not $keys.ContainsKey("global")) { $keys["global"] = @{} }
-
-foreach ($kv in @{ 'alt-`' = 'mod.open:folio'; 'ctrl-shift-y' = 'mod.open:folio' }.GetEnumerator()) {
-    if (-not $keys["global"].ContainsKey($kv.Key)) {
-        $keys["global"][$kv.Key] = $kv.Value
-        Write-Host "Bound $($kv.Key) -> $($kv.Value)"
-    } else {
-        Write-Host "Kept existing binding for $($kv.Key): $($keys['global'][$kv.Key])"
+foreach ($fileName in @("mod.json", "main.js", ".herdr-folio")) {
+    $srcFile = Join-Path $here "mods\folio\$fileName"
+    $tmpFile = Join-Path $dstMod ".$fileName.tmp.$PID"
+    $dstFile = Join-Path $dstMod $fileName
+    try {
+        Copy-Item -LiteralPath $srcFile -Destination $tmpFile -Force
+        [System.IO.File]::Move($tmpFile, $dstFile, $true)
+    } finally {
+        if (Test-Path -LiteralPath $tmpFile) {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
-$json = $keys | ConvertTo-Json -Depth 6
-[System.IO.File]::WriteAllText($keysPath, $json + "`n", [System.Text.UTF8Encoding]::new($false))
+$keysPath = Join-Path $HomeDir "keys.json"
+if (Test-Path -LiteralPath $keysPath) {
+    $rawKeys = Get-Content -LiteralPath $keysPath -Raw -Encoding UTF8
+    $keys = if ([string]::IsNullOrWhiteSpace($rawKeys)) { @{ global = @{} } } else { $rawKeys | ConvertFrom-Json -AsHashtable }
+} else {
+    $keys = @{ global = @{} }
+}
+if (-not ($keys -is [hashtable])) {
+    throw "Unexpected root structure in '$keysPath' (expected a JSON object)."
+}
+if (-not $keys.ContainsKey("global") -or $null -eq $keys["global"]) {
+    $keys["global"] = @{}
+}
+
+$defaults = [ordered]@{
+    'alt-`'        = 'mod.open:folio'
+    'ctrl-shift-y' = 'mod.open:folio'
+}
+foreach ($k in $defaults.Keys) {
+    if (-not $keys["global"].ContainsKey($k)) {
+        $keys["global"][$k] = $defaults[$k]
+        Write-Host "Bound $k -> $($defaults[$k])"
+    } else {
+        Write-Host "Kept existing binding for ${k}: $($keys['global'][$k])"
+    }
+}
+
+$json = ($keys | ConvertTo-Json -Depth 10) + "`n"
+$keysTmp = "$keysPath.tmp.$PID"
+try {
+    [System.IO.File]::WriteAllText($keysTmp, $json, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::Move($keysTmp, $keysPath, $true)
+} finally {
+    if (Test-Path -LiteralPath $keysTmp) {
+        Remove-Item -LiteralPath $keysTmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "Installed herdr-folio into $dstMod"

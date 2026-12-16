@@ -96,10 +96,12 @@ Pick whichever binding feels most natural on your keyboard (note: `keys.json` is
 
 > **Tip (Windows & International keyboards):** Avoid `ctrl-alt-<letter>` shortcuts on Windows—Windows treats `Ctrl+Alt` as `AltGr` on many layouts, and desktop apps (chat/screen-capture/translation tools) frequently hijack `Ctrl+Alt+C`. Use `ctrl-shift-*`, `alt-*`, or function keys (`f9`/`f10`) instead.
 
-## Privacy & Permissions
+## Privacy & Security
 
 - **Zero network requests**: Folio never connects to the internet or collects telemetry.
-- **Read-only transcript lookup**: Uses `exec` (`node` or `python3`, locally or via `on: machine` for remote Herdr spaces) only to read the last 10 assistant replies from `~/.gemini/antigravity-cli`, `~/.claude`, `~/.codex`, `~/.pi`, or `~/.omp`.
+- **Hardened CLI & strict workspace isolation**: Terminal-reported app names are mapped against a strict allowlist (`agy`, `claude`, `codex`, `pi`, `omp`) and passed after `--` to `node` / `python3`. Transcripts are strictly verified against the active pane's working directory (`cwd`) so sessions never bleed across projects, and stale turns are cleared immediately when switching terminals.
+- **WYSIWYG plain-text code cards**: Code blocks render in a pure plain-text monospace view (no secondary Markdown fence parsing), guaranteeing what you see in a card is 100% identical to what `Copy` puts on your clipboard.
+- **Safe atomic installers**: `install.ps1` and `install.sh` check a `.herdr-folio` ownership marker before overwriting an existing `mods/folio` directory (override with `-Force` / `--force`) and update `keys.json` via atomic temp-file replacement.
 
 ## Uninstall
 

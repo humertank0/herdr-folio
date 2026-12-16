@@ -12,14 +12,14 @@ Folio is an Obsidian-style Markdown and code-block reader for the Herdr desktop 
   - Center: four mode pills (25px tall, 6px radius, `selected` when active): **Full View**, **Code Only (N)**, **Clipboard**, and **Terminal**.
   - Right: turn navigation pills (`◀ Prev`, `1/10`, `Next ▶`), **Refresh**, language switch (**中文** / **EN**), and—when shown as an overlay—**◫ Split Right** and **✕**.
 - **Reading body (`canvas` background, 18px horizontal / 14px vertical padding, 12px gap, vertical scrollbar):**
-  - Prose paragraphs, headings, lists, and tables render as selectable Markdown blocks.
-  - Each fenced code block renders inside a rounded 8px card (`background` fill, 1px `border`, turning `done` green on copy) with a 32px `surface` header strip: `#1`..`#N` accent shortcut badge, uppercase language name, line count on the left, and **Copy** (plus **Copy 1-line** when `\` or `` ` `` line continuations exist) on the right.
+  - Prose paragraphs, headings, lists, and tables render as selectable Markdown blocks (`raw_html(false)`).
+  - Each fenced code block renders inside a rounded 8px card (`background` fill, 1px `border`, turning `done` green on copy) with a 32px `surface` header strip (`#1`..`#N` accent shortcut badge, uppercase language name, line count on the left, and **Copy** / **Copy 1-line** on the right) and a **pure plain-text monospace code body** (`overflow_x_scrollbar()` + `whitespace_nowrap()`), guaranteeing 100% WYSIWYG parity between what is displayed and what **Copy** writes to the clipboard (immune to nested Markdown fences of any backtick length).
 - **Footer bar (26px, `chrome` background, 11px `dim` text):** Keyboard shortcut hint on the left and total code-block count on the right.
 
 ## How it behaves
 
-- **Automatic multi-agent & multi-machine sync:** Follows the focused terminal (or sibling agent pane when docked in a split tab), whether on the local computer or a remote SSH / WSL machine. Reads the last 10 lossless assistant replies from Antigravity CLI (`agy`), Claude Code (`claude`), Codex (`codex`), `pi`, or `oh-my-pi` (`omp`), preferring sessions that match the active program and working directory.
-- **Docked live updates:** When docked via **◫ Split Right**, checks gently every 3.5 seconds while the window is visible and refreshes automatically when the focused terminal or agent status (`working` → `idle`/`done`) changes.
+- **Strict workspace-bound multi-agent & multi-machine sync:** Follows the focused terminal (or sibling agent pane when docked in a split tab), whether on the local computer or a remote SSH / WSL machine. Maps the terminal's reported program strictly through an allowlist (`agy`, `claude`, `codex`, `pi`, `omp`) and reads the last 10 lossless assistant replies **only** from sessions whose recorded workspace `cwd` matches the active pane's working folder—never falling back to other projects' sessions. Switching terminals clears the previous terminal's replies immediately before loading the new pane.
+- **Reactive live updates:** Updates reactively when Herdr's `focused()`, `panes()`, or `agents()` signals change (such as switching panes or an agent finishing a turn), without background polling timers.
 - **One-click & one-key copying:**
   - Clicking **Copy** (or pressing number keys `1`–`9`) copies the exact unwrapped code block without trailing whitespace, highlights the card border and button in `done` green (`✓ Copied`), and resets after 1.8 seconds.
   - Multi-line shell commands ending with `\` or PowerShell `` ` `` continuations show **Copy 1-line**, which joins continued lines into a single runnable command.
@@ -34,8 +34,8 @@ Folio is an Obsidian-style Markdown and code-block reader for the Herdr desktop 
 - `mods/folio/mod.json`: `"place": "none"`, `"focusable": true`, `"overlay": { "kind": "dialog", "width": 880, "height": 0.84 }`, and two command-palette entries (`mod.open` and `pane.split`).
 - `mods/folio/main.js`:
   - Uses `View`, `div` from `gpui-kit` and `h_flex`, `v_flex`, `TextView.markdown` from `gpui-base`.
-  - Uses `checking`, `closeOverlay`, `exec`, `focused`, `hc`, `panes`, `props`, `run`, `shared`, `spaces`, `theme`, `window` from `herdr`.
-  - Reads local and remote (`{ on: machine }`) agent JSONL transcripts (`~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl`, `~/.codex/sessions/**/*.jsonl`, `~/.claude/projects/*/*.jsonl`, `~/.pi/agent/sessions/**/*.jsonl`, `~/.omp/agent/sessions/**/*.jsonl`) via `exec` (`node` / `python3` / `python` fallback chain).
+  - Uses `checking`, `closeOverlay`, `exec`, `focused`, `hc`, `machines`, `panes`, `props`, `run`, `settings`, `spaces`, `theme`, `window` from `herdr`.
+  - Reads local and remote (`{ on: machine }`) agent JSONL transcripts (`~/.gemini/antigravity-cli/conversation_summaries.db` + `brain/*/.system_generated/logs/transcript_full.jsonl`, `~/.codex/sessions/**/*.jsonl`, `~/.claude/projects/*/*.jsonl`, `~/.pi/agent/sessions/**/*.jsonl`, `~/.omp/agent/sessions/**/*.jsonl`) via `exec` (`node` / `python3` / `python` fallback chain, always passing `--` to terminate runtime flag parsing).
   - Reads terminal fallback text via `hc(["read", "--lines", "90", terminal])`, clipboard via `cx.read_from_clipboard()`, and writes copied code via `cx.write_to_clipboard(text)`.
 - `keys.json`: binds `"alt-\`": "mod.open:folio"` and `"ctrl-shift-y": "mod.open:folio"` under `"global"`.
 
@@ -44,7 +44,8 @@ Folio is an Obsidian-style Markdown and code-block reader for the Herdr desktop 
 - GPUI rejects CSS `"transparent"` and malformed hex lengths (such as 10-digit hex from appending `"28"` onto an `#rrggbbaa` theme color) in `.bg()`: omit background on inactive pills with `.when(active, el => el.bg(t.selected))` and normalize `#rgb` / `#rrggbbaa` through `withAlpha()` before tinting.
 - Guard `init()` with `if (checking()) return;` before `this.refresh()`, implement `async close()` with a monotonic `reqSeq` counter to drop stale out-of-order `exec` replies, and skip `exec` when `machines()` reports a remote host as `"unavailable"`.
 - Agent session JSONL files can grow to hundreds of megabytes: both `NODE_EXTRACTOR` and `PY_EXTRACTOR` seek to the last 1.5 MB (`tail_lines`), skip individual lines above 512 KB, and cap rendered turn length (`80,000` chars) and segment count (`60`) so GPUI never freezes or runs out of memory.
-- Never use `Math.max(...array)` on regex matches (large blocks throw `RangeError: Maximum call stack size exceeded`); find the longest backtick run with a plain loop in `wrapFence()`, and check `focused()?.pane` before calling `pane.split`.
+- Never pass raw terminal-reported `app` strings (`OSC 7501` values can start with `-`) directly to `node -e` or `python3 -c`: always map through `normalizeAgentKind()` to a fixed allowlist (`agy | claude | codex | pi | omp`) AND pass `--` before positional arguments so neither Node nor Python can interpret arguments as CLI flags.
+- Enforce exact workspace `cwd` verification inside both `NODE_EXTRACTOR` and `PY_EXTRACTOR` (fail closed with empty results on plain shells or unmatched folders so replies never bleed across projects), clear `this.turns` immediately on terminal switch, render code cards as pure plain-text monospace lines (never re-wrap code in Markdown fences), and check `focused()?.pane` before calling `pane.split`.
 - Remote machines in Herdr can be Linux, macOS, WSL, or Windows: try `python3`, then `node`, then `python` so transcript extraction works regardless of which runtime is installed on that host.
 - Notice: Folio runs `node` or `python3` via `exec` (locally or on the focused space's remote machine) solely to read local agent session JSONL transcripts, and makes zero network requests.
 
