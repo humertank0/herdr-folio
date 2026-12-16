@@ -583,7 +583,8 @@ if kind == "agy":
                     continue
                 mtime_ms = int(os.path.getmtime(real_f or cdir) * 1000)
                 lbl = (rtitle or "").strip() or f"Conversation {cid[:8]}"
-                candidates.append({"uid": make_uid(real_f or cdir), "id": cid, "stem": cid, "file": real_f, "mtimeMs": mtime_ms, "label": lbl[:80]})
+                # Always derive Antigravity UID from verified conversation directory cdir so first reply creation never changes UID
+                candidates.append({"uid": make_uid(cdir), "id": cid, "stem": cid, "file": real_f, "mtimeMs": mtime_ms, "label": lbl[:80]})
         except Exception:
             candidates = []
 elif kind == "codex":
@@ -699,7 +700,7 @@ def find_unique_cand(tok, allow_stem=True):
 
 def resolve_by_pid(pid):
     if pid <= 0:
-        return None
+        return (None, False)
     hits = {}
     conflict = False
     if kind == "claude":
@@ -708,11 +709,13 @@ def resolve_by_pid(pid):
         if pfile and os.path.basename(pfile) == f"{pid}.json":
             o = read_bounded_json(pfile, 16384)
             if isinstance(o, dict) and int(o.get("pid") or 0) == pid:
-                hit, collided = find_unique_cand(str(o.get("sessionId") or "").strip(), allow_stem=False)
-                if collided:
-                    conflict = True
-                elif hit:
-                    hits[hit["uid"]] = hit
+                raw_sid = str(o.get("sessionId") or "").strip()
+                if raw_sid:
+                    hit, collided = find_unique_cand(raw_sid, allow_stem=False)
+                    if collided or not hit:
+                        conflict = True
+                    else:
+                        hits[hit["uid"]] = hit
     if os.path.isdir(f"/proc/{pid}"):
         pids = [pid]
         try:
@@ -746,19 +749,21 @@ def resolve_by_pid(pid):
                 base = os.path.basename(t_real)
                 if kind == "agy" and base.endswith(".lock") and os.path.dirname(t_real) == pres_root:
                     hit, collided = find_unique_cand(base[:-5], allow_stem=False)
-                    if collided:
+                    if collided or not hit:
                         conflict = True
-                    elif hit:
+                    else:
                         hits[hit["uid"]] = hit
                 if kind == "codex" and base.endswith(".lock") and os.path.dirname(t_real) == codex_locks:
                     hit, collided = find_unique_cand(base[:-5], allow_stem=False)
-                    if collided:
+                    if collided or not hit:
                         conflict = True
-                    elif hit:
+                    else:
                         hits[hit["uid"]] = hit
-    if conflict or len(hits) != 1:
-        return None
-    return next(iter(hits.values()))
+    if conflict or len(hits) > 1:
+        return (None, True)
+    if len(hits) == 1:
+        return (next(iter(hits.values())), False)
+    return (None, False)
 
 chosen = None
 bound_by = ""
@@ -766,7 +771,7 @@ pin_invalidated = False
 
 if pinned_uid:
     inst_ok = (fg_pid > 0 and bool(live_proc_inst) and pinned_proc_inst == live_proc_inst) or (
-        fg_pid == 0 and pinned_proc_inst == "__EPHEMERAL__"
+        not live_proc_inst and pinned_proc_inst == "__EPHEMERAL__"
     )
     if not inst_ok:
         pin_invalidated = True
@@ -780,16 +785,23 @@ if pinned_uid:
         print(json.dumps({"ok": False, "reason": reason, "turns": [], "candidates": summary, "procInst": live_proc_inst, "pinInvalidated": True}, ensure_ascii=False))
         sys.exit(0)
 
-if not chosen and argv_hint:
-    hit, _ = find_unique_cand(argv_hint, allow_stem=True)
-    if hit:
-        chosen = hit
-        bound_by = "argv"
-
-if not chosen and fg_pid > 0:
-    chosen = resolve_by_pid(fg_pid)
-    if chosen:
+if not chosen:
+    argv_hit, argv_collided = find_unique_cand(argv_hint, allow_stem=True) if argv_hint else (None, False)
+    pid_hit, pid_conflict = resolve_by_pid(fg_pid) if fg_pid > 0 else (None, False)
+    if argv_collided or pid_conflict:
+        chosen = None
+    elif argv_hint and pid_hit:
+        if argv_hit and argv_hit["uid"] == pid_hit["uid"]:
+            chosen = pid_hit
+            bound_by = "pid"
+        else:
+            chosen = None
+    elif pid_hit:
+        chosen = pid_hit
         bound_by = "pid"
+    elif argv_hit:
+        chosen = argv_hit
+        bound_by = "argv"
 
 if not chosen:
     reason = "ambiguous" if candidates else "none"
@@ -1158,7 +1170,8 @@ if (kind === "agy") {
         if (!realF && !Boolean(r.not_fully_idle)) continue;
         const mtimeMs = Math.trunc(fs.statSync(realF || cdir).mtimeMs);
         const lbl = String(r.title || "").trim() || ("Conversation " + cid.slice(0, 8));
-        candidates.push({ uid: makeUid(realF || cdir), id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) });
+        // Always derive Antigravity UID from verified conversation directory cdir so first reply creation never changes UID
+        candidates.push({ uid: makeUid(cdir), id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) });
       }
     } catch {}
   }
@@ -1272,7 +1285,7 @@ function findUniqueCand(tok, allowStem = true) {
 }
 
 function resolveByPid(pid) {
-  if (pid <= 0) return null;
+  if (pid <= 0) return { hit: null, conflict: false };
   const hits = new Map();
   let conflict = false;
   if (kind === "claude") {
@@ -1282,9 +1295,12 @@ function resolveByPid(pid) {
     if (pfile && path.basename(pfile) === expectedName) {
       const o = readBoundedJson(pfile, 16384);
       if (o && typeof o === "object" && Number(o.pid || 0) === pid) {
-        const res = findUniqueCand(String(o.sessionId || "").trim(), false);
-        if (res.collided) conflict = true;
-        else if (res.hit) hits.set(res.hit.uid, res.hit);
+        const rawSid = String(o.sessionId || "").trim();
+        if (rawSid) {
+          const res = findUniqueCand(rawSid, false);
+          if (res.collided || !res.hit) conflict = true;
+          else hits.set(res.hit.uid, res.hit);
+        }
       }
     }
   }
@@ -1320,19 +1336,20 @@ function resolveByPid(pid) {
         const base = path.basename(tReal);
         if (kind === "agy" && presRoot && base.endsWith(".lock") && path.dirname(tReal) === presRoot) {
           const res = findUniqueCand(base.slice(0, -5), false);
-          if (res.collided) conflict = true;
-          else if (res.hit) hits.set(res.hit.uid, res.hit);
+          if (res.collided || !res.hit) conflict = true;
+          else hits.set(res.hit.uid, res.hit);
         }
         if (kind === "codex" && codexLocks && base.endsWith(".lock") && path.dirname(tReal) === codexLocks) {
           const res = findUniqueCand(base.slice(0, -5), false);
-          if (res.collided) conflict = true;
-          else if (res.hit) hits.set(res.hit.uid, res.hit);
+          if (res.collided || !res.hit) conflict = true;
+          else hits.set(res.hit.uid, res.hit);
         }
       }
     }
   }
-  if (conflict || hits.size !== 1) return null;
-  return hits.values().next().value;
+  if (conflict || hits.size > 1) return { hit: null, conflict: true };
+  if (hits.size === 1) return { hit: hits.values().next().value, conflict: false };
+  return { hit: null, conflict: false };
 }
 
 let chosen = null;
@@ -1341,7 +1358,7 @@ let pinInvalidated = false;
 
 if (pinnedUid) {
   const instOk = (fgPid > 0 && Boolean(liveProcInst) && pinnedProcInst === liveProcInst) ||
-                 (fgPid === 0 && pinnedProcInst === "__EPHEMERAL__");
+                 (!liveProcInst && pinnedProcInst === "__EPHEMERAL__");
   if (!instOk) {
     pinInvalidated = true;
   } else if (UID_RE.test(pinnedUid)) {
@@ -1364,17 +1381,25 @@ if (pinnedUid) {
   }
 }
 
-if (!chosen && argvHint) {
-  const res = findUniqueCand(argvHint, true);
-  if (res.hit) {
-    chosen = res.hit;
+if (!chosen) {
+  const argvRes = argvHint ? findUniqueCand(argvHint, true) : { hit: null, collided: false };
+  const pidRes = fgPid > 0 ? resolveByPid(fgPid) : { hit: null, conflict: false };
+  if (argvRes.collided || pidRes.conflict) {
+    chosen = null;
+  } else if (argvHint && pidRes.hit) {
+    if (argvRes.hit && argvRes.hit.uid === pidRes.hit.uid) {
+      chosen = pidRes.hit;
+      boundBy = "pid";
+    } else {
+      chosen = null;
+    }
+  } else if (pidRes.hit) {
+    chosen = pidRes.hit;
+    boundBy = "pid";
+  } else if (argvRes.hit) {
+    chosen = argvRes.hit;
     boundBy = "argv";
   }
-}
-
-if (!chosen && fgPid > 0) {
-  chosen = resolveByPid(fgPid);
-  if (chosen) boundBy = "pid";
 }
 
 if (!chosen) {
@@ -1517,6 +1542,21 @@ export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
     isFolded,
     isCardTruncated,
   };
+}
+
+export function lookupPinnedSlot(persistable, slotKey, pinnedMap, ephemeralMap) {
+  if (!slotKey) return { pinnedUid: "", pinnedProcInst: "" };
+  if (persistable) {
+    const saved = pinnedMap.get(slotKey);
+    if (saved && saved.uid && saved.procInst) {
+      return { pinnedUid: saved.uid, pinnedProcInst: saved.procInst };
+    }
+  }
+  const ephemUid = ephemeralMap.get(slotKey) || "";
+  if (ephemUid) {
+    return { pinnedUid: ephemUid, pinnedProcInst: "__EPHEMERAL__" };
+  }
+  return { pinnedUid: "", pinnedProcInst: "" };
 }
 
 export function cleanTerminalText(raw) {
@@ -1737,6 +1777,7 @@ export default class FolioReader extends View {
                 if (this.closed || this.loading) return;
                 const sig = this.buildProcSig(target, pInfo);
                 if (this.activeProcSig && sig !== this.activeProcSig) {
+                  if (this.currentBindSlot) this.ephemeralPins.delete(this.currentBindSlot);
                   this.turns = [];
                   this.turnIdx = 0;
                   this.copiedKey = null;
@@ -1946,6 +1987,7 @@ export default class FolioReader extends View {
           if (this.closed || myReq !== this.reqSeq) return;
           const procSig = this.buildProcSig(target, procInfo);
           if (this.activeProcSig && this.activeProcSig !== procSig) {
+            if (this.currentBindSlot) this.ephemeralPins.delete(this.currentBindSlot);
             this.turns = [];
             this.turnIdx = 0;
             this.copiedKey = null;
@@ -1962,6 +2004,7 @@ export default class FolioReader extends View {
             ? `${target.machine ?? "local"}|${target.terminal ?? ""}|pid:${effectivePid}|${target.agentKind}|${normPathKey(effectiveCwd)}`
             : `${target.machine ?? "local"}|${target.terminal ?? ""}|ephem:${procInfo.termCreatedMs}|${target.agentKind}|${normPathKey(effectiveCwd)}`;
           if (this.currentBindSlot && this.currentBindSlot !== bindSlot) {
+            this.ephemeralPins.delete(this.currentBindSlot);
             this.turns = [];
             this.turnIdx = 0;
             this.sessionId = "";
@@ -1972,21 +2015,12 @@ export default class FolioReader extends View {
           }
           this.currentBindSlot = bindSlot;
           this.currentBindPersistable = persistable;
-          let pinnedUid = "";
-          let pinnedProcInst = "";
-          if (persistable) {
-            const saved = this.pinnedSessions.get(bindSlot);
-            if (saved) {
-              pinnedUid = saved.uid;
-              pinnedProcInst = saved.procInst;
-            }
-          } else {
-            const ephemUid = this.ephemeralPins.get(bindSlot) || "";
-            if (ephemUid) {
-              pinnedUid = ephemUid;
-              pinnedProcInst = "__EPHEMERAL__";
-            }
-          }
+          const { pinnedUid, pinnedProcInst } = lookupPinnedSlot(
+            persistable,
+            bindSlot,
+            this.pinnedSessions,
+            this.ephemeralPins
+          );
 
           const syncKey = `${paneIdentity}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
           this.lastTargetKey = syncKey;
@@ -2056,8 +2090,10 @@ export default class FolioReader extends View {
   bindCandidateSession(cx, candUid) {
     if (!this.currentBindSlot || !/^[0-9a-f]{24}$/.test(candUid)) return;
     if (this.currentBindPersistable && this.currentProcInst) {
+      this.ephemeralPins.delete(this.currentBindSlot);
       this.savePinnedSession(this.currentBindSlot, candUid, this.currentProcInst);
     } else {
+      this.deletePinnedSession(this.currentBindSlot);
       this.ephemeralPins.set(this.currentBindSlot, candUid);
     }
     this.pickingSession = false;
