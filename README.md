@@ -96,12 +96,9 @@ Pick whichever binding feels most natural on your keyboard (note: `keys.json` is
 
 > **Tip (Windows & International keyboards):** Avoid `ctrl-alt-<letter>` shortcuts on Windows—Windows treats `Ctrl+Alt` as `AltGr` on many layouts, and desktop apps (chat/screen-capture/translation tools) frequently hijack `Ctrl+Alt+C`. Use `ctrl-shift-*`, `alt-*`, or function keys (`f9`/`f10`) instead.
 
-## Privacy & Security
+## Data Privacy
 
-- **Zero network requests**: Folio never connects to the internet or collects telemetry.
-- **Hardened CLI & strict session-ID isolation**: Terminal-reported app names are mapped against a strict allowlist (`agy`, `claude`, `codex`, `pi`, `omp`) and passed after `--` to `node` / `python3`. Every path segment under each agent's root is checked against symlinks and Windows NTFS junctions/reparse points (`FILE_ATTRIBUTE_REPARSE_POINT` + canonical `realpath` equality). Candidate matching prioritizes exact session IDs and rejects multi-match/multi-FD conflicts, and user-confirmed bindings are locked to the kernel process-instance start time (`CreationTime` / `boot_id:starttime`) so recycled PIDs never inherit stale bindings.
-- **Bounded WYSIWYG plain-text code cards**: Code blocks render in a pure plain-text monospace view (strictly capped at 80,000 chars, 400 lines/card, and 800 total preview lines/page, with explicit truncation banners on both plain-text and fenced-Markdown pastes), guaranteeing the primary `Copy` button always matches the exact displayed text.
-- **Safe ACL-first atomic installers**: `install.ps1` and `install.sh` check a `.herdr-folio` ownership marker before overwriting `mods/folio` (override with `-Force` / `--force`) and apply original mode bits, POSIX/macOS extended ACLs & xattrs, or Windows NTFS ACLs onto an empty temp file *before* writing `keys.json` content (failing closed if ACL setup fails).
+Folio runs 100% locally inside Herdr (or over your own Herdr SSH / WSL connection) in read-only mode. No conversation data, code snippets, or telemetry are ever uploaded or sent over the network.
 
 ## Uninstall
 

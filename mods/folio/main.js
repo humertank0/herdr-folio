@@ -536,92 +536,119 @@ def parse_pi_turns(path):
 
 home = os.path.expanduser("~")
 live_proc_inst = get_proc_inst(fg_pid)
-candidates = []
+cand_map = {}
+deadline = datetime.datetime.now().timestamp() + 3.0
 
-if kind == "agy":
-    db_path = os.path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db")
-    brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
-    if os.path.isfile(db_path) and os.path.isdir(brain_root):
-        real_brain = os.path.realpath(brain_root)
+def add_cand(c):
+    if c and c.get("uid"):
+        cand_map[c["uid"]] = c
+
+real_brain = ""
+agy_con = None
+
+def inspect_agy_row(cid, rtitle, ws_raw, active_flag):
+    if not real_brain or not isinstance(cid, str) or not UUID_RE.match(cid):
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    try:
+        uris = json.loads(ws_raw or "[]")
+    except Exception:
+        uris = []
+    norm_uris = [norm_path(u) for u in uris if u]
+    cwd_match = (target_cwd in norm_uris)
+    cdir = safe_subpath(real_brain, cid, want_dir=True)
+    if not cdir:
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    raw_p1 = os.path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl")
+    raw_p2 = os.path.join(cdir, ".system_generated", "logs", "transcript.jsonl")
+    sg_raw = os.path.join(cdir, ".system_generated")
+    lg_raw = os.path.join(sg_raw, "logs")
+    if os.path.lexists(sg_raw) and not safe_subpath(real_brain, f"{cid}/.system_generated", want_dir=True):
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    if os.path.lexists(lg_raw) and not safe_subpath(real_brain, f"{cid}/.system_generated/logs", want_dir=True):
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    f1 = safe_subpath(real_brain, f"{cid}/.system_generated/logs/transcript_full.jsonl", want_dir=False)
+    f2 = safe_subpath(real_brain, f"{cid}/.system_generated/logs/transcript.jsonl", want_dir=False)
+    if (os.path.lexists(raw_p1) and not f1) or (os.path.lexists(raw_p2) and not f2):
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    real_f = f1 or f2
+    if not real_f and not bool(active_flag):
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    mtime_ms = int(os.path.getmtime(real_f or cdir) * 1000)
+    lbl = (rtitle or "").strip() or f"Conversation {cid[:8]}"
+    return {
+        "valid": True,
+        "cwdMatch": cwd_match,
+        "cand": {"uid": make_uid(cdir), "id": cid, "stem": cid, "file": real_f, "mtimeMs": mtime_ms, "label": lbl[:80]},
+    }
+
+def lookup_agy_cid(cid):
+    if not agy_con or not isinstance(cid, str) or not UUID_RE.match(cid):
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    try:
+        row = agy_con.execute(
+            "SELECT conversation_id, title, workspace_uris, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? AND nesting_depth = 0",
+            (cid,),
+        ).fetchone()
+        if not row:
+            return {"valid": False, "cwdMatch": False, "cand": None}
+        return inspect_agy_row(row[0], row[1], row[2], row[3])
+    except Exception:
+        return {"valid": False, "cwdMatch": False, "cand": None}
+
+codex_root = os.path.join(home, ".codex", "sessions")
+claude_root = os.path.join(home, ".claude", "projects")
+sub_dir = ".pi" if kind == "pi" else ".omp"
+pi_root = os.path.join(home, sub_dir, "agent", "sessions")
+all_files = []
+
+def inspect_codex_file(f):
+    real_f = safe_under_root(f, codex_root)
+    if not real_f:
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    stem = os.path.splitext(os.path.basename(real_f))[0]
+    for line in head_lines(real_f, 10, max_bytes=16384):
         try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            rows = con.execute(
-                "SELECT conversation_id, title, workspace_uris, step_count, not_fully_idle FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 60"
-            ).fetchall()
-            con.close()
-            for cid, rtitle, ws_raw, step_count, active_flag in rows:
-                if not isinstance(cid, str) or not UUID_RE.match(cid):
-                    continue
-                try:
-                    uris = json.loads(ws_raw or "[]")
-                except Exception:
-                    uris = []
-                norm_uris = [norm_path(u) for u in uris if u]
-                if target_cwd not in norm_uris:
-                    continue
-                # Walk every component under real_brain (blocks NTFS junctions, symlinks, and intra-brain cross-session links)
-                cdir = safe_subpath(real_brain, cid, want_dir=True)
-                if not cdir:
-                    continue
-                raw_p1 = os.path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl")
-                raw_p2 = os.path.join(cdir, ".system_generated", "logs", "transcript.jsonl")
-                f1 = safe_subpath(real_brain, f"{cid}/.system_generated/logs/transcript_full.jsonl", want_dir=False)
-                f2 = safe_subpath(real_brain, f"{cid}/.system_generated/logs/transcript.jsonl", want_dir=False)
-                if os.path.lexists(raw_p1) and not f1:
-                    continue
-                if os.path.lexists(raw_p2) and not f2:
-                    continue
-                # Also reject if intermediate .system_generated or logs is a reparse point / junction
-                sg_raw = os.path.join(cdir, ".system_generated")
-                if os.path.lexists(sg_raw) and not safe_subpath(real_brain, f"{cid}/.system_generated", want_dir=True):
-                    continue
-                lg_raw = os.path.join(sg_raw, "logs")
-                if os.path.lexists(lg_raw) and not safe_subpath(real_brain, f"{cid}/.system_generated/logs", want_dir=True):
-                    continue
-                real_f = f1 or f2
-                if not real_f and not bool(active_flag):
-                    continue
-                mtime_ms = int(os.path.getmtime(real_f or cdir) * 1000)
-                lbl = (rtitle or "").strip() or f"Conversation {cid[:8]}"
-                # Always derive Antigravity UID from verified conversation directory cdir so first reply creation never changes UID
-                candidates.append({"uid": make_uid(cdir), "id": cid, "stem": cid, "file": real_f, "mtimeMs": mtime_ms, "label": lbl[:80]})
+            o = json.loads(line)
         except Exception:
-            candidates = []
-elif kind == "codex":
-    codex_root = os.path.join(home, ".codex", "sessions")
-    files = sorted(glob.glob(os.path.join(codex_root, "*/*/*/*.jsonl")), key=os.path.getmtime, reverse=True)
-    for f in files[:40]:
-        real_f = safe_under_root(f, codex_root)
-        if not real_f:
             continue
-        stem = os.path.splitext(os.path.basename(real_f))[0]
-        sid = ""
-        matched = False
-        for line in head_lines(real_f, 10):
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            if o.get("type") == "session_meta":
-                pl = o.get("payload") or {}
-                matched = (norm_path(pl.get("cwd") or "") == target_cwd)
-                sid = str(pl.get("id") or stem).strip()
-                break
-        if matched and SAFE_ID_RE.match(sid):
+        if o.get("type") == "session_meta":
+            pl = o.get("payload") or {}
+            sid = str(pl.get("id") or stem).strip()
+            if not SAFE_ID_RE.match(sid):
+                return {"valid": False, "cwdMatch": False, "cand": None}
+            cwd_match = (norm_path(pl.get("cwd") or "") == target_cwd)
             mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            candidates.append({"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Codex {fmt_mtime(mtime_ms)}"})
-elif kind == "claude":
-    claude_root = os.path.join(home, ".claude", "projects")
-    files = sorted(glob.glob(os.path.join(claude_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
-    for f in files[:40]:
-        real_f = safe_under_root(f, claude_root)
-        if not real_f:
+            return {
+                "valid": True,
+                "cwdMatch": cwd_match,
+                "cand": {"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Codex {fmt_mtime(mtime_ms)}"},
+            }
+    return {"valid": False, "cwdMatch": False, "cand": None}
+
+def inspect_claude_file(f):
+    real_f = safe_under_root(f, claude_root)
+    if not real_f:
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    stem = os.path.splitext(os.path.basename(real_f))[0]
+    seen_cwd = False
+    cwd_match = False
+    sid = stem
+    for line in head_lines(real_f, 30, max_bytes=32768):
+        if '"cwd"' not in line:
             continue
-        stem = os.path.splitext(os.path.basename(real_f))[0]
-        matched = False
-        seen_cwd = False
-        sid = stem
-        for line in head_lines(real_f, 30):
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        raw_c = o.get("cwd")
+        if isinstance(raw_c, str) and raw_c.strip():
+            seen_cwd = True
+            cwd_match = (norm_path(raw_c) == target_cwd)
+            if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
+                sid = o["sessionId"].strip()
+            break
+    if not seen_cwd:
+        for line in tail_lines(real_f, 131072):
             if '"cwd"' not in line:
                 continue
             try:
@@ -631,72 +658,171 @@ elif kind == "claude":
             raw_c = o.get("cwd")
             if isinstance(raw_c, str) and raw_c.strip():
                 seen_cwd = True
-                matched = (norm_path(raw_c) == target_cwd)
+                cwd_match = (norm_path(raw_c) == target_cwd)
                 if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
                     sid = o["sessionId"].strip()
                 break
-        if not seen_cwd:
-            for line in tail_lines(real_f, 131072):
-                if '"cwd"' not in line:
-                    continue
-                try:
-                    o = json.loads(line)
-                except Exception:
-                    continue
-                raw_c = o.get("cwd")
-                if isinstance(raw_c, str) and raw_c.strip():
-                    seen_cwd = True
-                    matched = (norm_path(raw_c) == target_cwd)
-                    if isinstance(o.get("sessionId"), str) and o["sessionId"].strip():
-                        sid = o["sessionId"].strip()
-                    break
-        if matched and SAFE_ID_RE.match(sid):
-            mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            candidates.append({"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Claude {fmt_mtime(mtime_ms)}"})
-elif kind in ("pi", "omp"):
-    sub_dir = ".pi" if kind == "pi" else ".omp"
-    pi_root = os.path.join(home, sub_dir, "agent", "sessions")
-    files = sorted(glob.glob(os.path.join(pi_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
-    for f in files[:40]:
-        real_f = safe_under_root(f, pi_root)
-        if not real_f:
+    if not seen_cwd or not SAFE_ID_RE.match(sid):
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    mtime_ms = int(os.path.getmtime(real_f) * 1000)
+    return {
+        "valid": True,
+        "cwdMatch": cwd_match,
+        "cand": {"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"Claude {fmt_mtime(mtime_ms)}"},
+    }
+
+def inspect_pi_file(f):
+    real_f = safe_under_root(f, pi_root)
+    if not real_f:
+        return {"valid": False, "cwdMatch": False, "cand": None}
+    stem = os.path.splitext(os.path.basename(real_f))[0]
+    for line in head_lines(real_f, 10, max_bytes=16384):
+        try:
+            o = json.loads(line)
+        except Exception:
             continue
-        stem = os.path.splitext(os.path.basename(real_f))[0]
-        matched = False
-        sid = stem
-        for line in head_lines(real_f, 10):
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            if o.get("type") == "session":
-                matched = (norm_path(o.get("cwd") or "") == target_cwd)
-                if isinstance(o.get("id"), str) and o["id"].strip():
-                    sid = o["id"].strip()
-                break
-        if matched and SAFE_ID_RE.match(sid):
+        if o.get("type") == "session":
+            sid = str(o.get("id") or "").strip() or stem
+            if not SAFE_ID_RE.match(sid):
+                return {"valid": False, "cwdMatch": False, "cand": None}
+            cwd_match = (norm_path(o.get("cwd") or "") == target_cwd)
             mtime_ms = int(os.path.getmtime(real_f) * 1000)
-            candidates.append({"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"{kind.upper()} {fmt_mtime(mtime_ms)}"})
+            return {
+                "valid": True,
+                "cwdMatch": cwd_match,
+                "cand": {"uid": make_uid(real_f), "id": sid, "stem": stem, "file": real_f, "mtimeMs": mtime_ms, "label": f"{kind.upper()} {fmt_mtime(mtime_ms)}"},
+            }
+    return {"valid": False, "cwdMatch": False, "cand": None}
 
-candidates.sort(key=lambda c: c["mtimeMs"], reverse=True)
-summary = [{"uid": c["uid"], "id": c["id"], "label": c["label"], "updated": fmt_mtime(c["mtimeMs"])} for c in candidates[:12]]
+if kind == "agy":
+    db_path = os.path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db")
+    brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
+    if os.path.isfile(db_path) and os.path.isdir(brain_root):
+        real_brain = os.path.realpath(brain_root)
+        try:
+            agy_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            rows = agy_con.execute(
+                "SELECT conversation_id, title, workspace_uris, not_fully_idle FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 5000"
+            ).fetchall()
+            for cid, rtitle, ws_raw, active_flag in rows:
+                if target_cwd not in (ws_raw or "").lower() and "\\\\" not in (ws_raw or "") and "%" not in (ws_raw or ""):
+                    # Still verify norm_path via inspect_agy_row when potentially matching
+                    pass
+                info = inspect_agy_row(cid, rtitle, ws_raw, active_flag)
+                if info["valid"] and info["cwdMatch"]:
+                    add_cand(info["cand"])
+        except Exception:
+            cand_map.clear()
+elif kind == "codex":
+    all_files = sorted(glob.glob(os.path.join(codex_root, "*/*/*/*.jsonl")), key=os.path.getmtime, reverse=True)
+    for idx, f in enumerate(all_files):
+        if idx >= 5000 or (idx % 64 == 0 and datetime.datetime.now().timestamp() > deadline):
+            break
+        info = inspect_codex_file(f)
+        if info["valid"] and info["cwdMatch"]:
+            add_cand(info["cand"])
+elif kind == "claude":
+    all_files = sorted(glob.glob(os.path.join(claude_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
+    for idx, f in enumerate(all_files):
+        if idx >= 5000 or (idx % 64 == 0 and datetime.datetime.now().timestamp() > deadline):
+            break
+        info = inspect_claude_file(f)
+        if info["valid"] and info["cwdMatch"]:
+            add_cand(info["cand"])
+elif kind in ("pi", "omp"):
+    all_files = sorted(glob.glob(os.path.join(pi_root, "*/*.jsonl")), key=os.path.getmtime, reverse=True)
+    for idx, f in enumerate(all_files):
+        if idx >= 5000 or (idx % 64 == 0 and datetime.datetime.now().timestamp() > deadline):
+            break
+        info = inspect_pi_file(f)
+        if info["valid"] and info["cwdMatch"]:
+            add_cand(info["cand"])
 
-# Exact-ID priority + multi-match rejection (never picks newest on collision; no suffix matching)
+def probe_token_files(tok):
+    # Independently locate any session matching tok even if all_files exceeded the scan deadline
+    foreign = False
+    if not tok or not SAFE_ID_RE.match(tok):
+        return False
+    if kind == "agy" and UUID_RE.match(tok):
+        info = lookup_agy_cid(tok)
+        if info["valid"]:
+            if info["cwdMatch"]:
+                add_cand(info["cand"])
+            else:
+                foreign = True
+    elif kind == "claude":
+        for f in glob.glob(os.path.join(claude_root, "*", f"{tok}.jsonl")):
+            info = inspect_claude_file(f)
+            if info["valid"]:
+                if info["cwdMatch"]:
+                    add_cand(info["cand"])
+                else:
+                    foreign = True
+    elif kind == "codex":
+        for f in all_files:
+            base = os.path.splitext(os.path.basename(f))[0]
+            if base == tok or tok in base:
+                info = inspect_codex_file(f)
+                if info["valid"] and (info["cand"]["id"] == tok or info["cand"]["stem"] == tok):
+                    if info["cwdMatch"]:
+                        add_cand(info["cand"])
+                    else:
+                        foreign = True
+    elif kind in ("pi", "omp"):
+        for f in all_files:
+            base = os.path.splitext(os.path.basename(f))[0]
+            if base == tok or tok in base:
+                info = inspect_pi_file(f)
+                if info["valid"] and (info["cand"]["id"] == tok or info["cand"]["stem"] == tok):
+                    if info["cwdMatch"]:
+                        add_cand(info["cand"])
+                    else:
+                        foreign = True
+    return foreign
+
 def find_unique_cand(tok, allow_stem=True):
     if not tok or not SAFE_ID_RE.match(tok):
         return (None, False)
-    exact = [c for c in candidates if c["id"] == tok]
+    cands = list(cand_map.values())
+    exact = [c for c in cands if c["id"] == tok]
     if len(exact) == 1:
         return (exact[0], False)
     if len(exact) > 1:
         return (None, True)
     if allow_stem:
-        by_stem = [c for c in candidates if c["stem"] == tok]
+        by_stem = [c for c in cands if c["stem"] == tok]
         if len(by_stem) == 1:
             return (by_stem[0], False)
         if len(by_stem) > 1:
             return (None, True)
     return (None, False)
+
+def inspect_direct_fd(t_real):
+    # Independently validates an open FD path without relying on pre-scanned candidates
+    if kind == "codex" and os.path.isdir(codex_root):
+        rc = os.path.normcase(os.path.realpath(codex_root))
+        tc = os.path.normcase(t_real)
+        if tc != rc and os.path.commonpath([rc, tc]) == rc and t_real.endswith(".jsonl"):
+            return inspect_codex_file(t_real)
+    elif kind == "claude" and os.path.isdir(claude_root):
+        rc = os.path.normcase(os.path.realpath(claude_root))
+        tc = os.path.normcase(t_real)
+        if tc != rc and os.path.commonpath([rc, tc]) == rc and t_real.endswith(".jsonl"):
+            return inspect_claude_file(t_real)
+    elif kind in ("pi", "omp") and os.path.isdir(pi_root):
+        rc = os.path.normcase(os.path.realpath(pi_root))
+        tc = os.path.normcase(t_real)
+        if tc != rc and os.path.commonpath([rc, tc]) == rc and t_real.endswith(".jsonl"):
+            return inspect_pi_file(t_real)
+    elif kind == "agy" and real_brain:
+        rb = os.path.normcase(real_brain)
+        tc = os.path.normcase(t_real)
+        if tc != rb and os.path.commonpath([rb, tc]) == rb and t_real.endswith(".jsonl"):
+            rel = os.path.relpath(t_real, real_brain).replace("\\\\", "/")
+            first_seg = rel.split("/")[0]
+            if UUID_RE.match(first_seg):
+                return lookup_agy_cid(first_seg)
+    return None
 
 def resolve_by_pid(pid):
     if pid <= 0:
@@ -711,6 +837,8 @@ def resolve_by_pid(pid):
             if isinstance(o, dict) and int(o.get("pid") or 0) == pid:
                 raw_sid = str(o.get("sessionId") or "").strip()
                 if raw_sid:
+                    if probe_token_files(raw_sid):
+                        conflict = True
                     hit, collided = find_unique_cand(raw_sid, allow_stem=False)
                     if collided or not hit:
                         conflict = True
@@ -728,7 +856,6 @@ def resolve_by_pid(pid):
             pass
         pres_root = os.path.realpath(os.path.join(home, ".gemini", "antigravity-cli", "presence"))
         codex_locks = os.path.realpath(os.path.join(home, ".codex", "thread-writer-locks"))
-        file_map = {c["file"]: c for c in candidates if c["file"]}
         for p in pids:
             fd_dir = f"/proc/{p}/fd"
             if not os.path.isdir(fd_dir):
@@ -742,19 +869,30 @@ def resolve_by_pid(pid):
                     t_real = os.path.realpath(os.path.join(fd_dir, n))
                 except Exception:
                     continue
-                if t_real in file_map:
-                    c = file_map[t_real]
-                    hits[c["uid"]] = c
+                direct = inspect_direct_fd(t_real)
+                if direct is not None:
+                    if direct["valid"]:
+                        if direct["cwdMatch"]:
+                            add_cand(direct["cand"])
+                            hits[direct["cand"]["uid"]] = direct["cand"]
+                        else:
+                            conflict = True
                     continue
                 base = os.path.basename(t_real)
                 if kind == "agy" and base.endswith(".lock") and os.path.dirname(t_real) == pres_root:
-                    hit, collided = find_unique_cand(base[:-5], allow_stem=False)
+                    lock_id = base[:-5]
+                    if probe_token_files(lock_id):
+                        conflict = True
+                    hit, collided = find_unique_cand(lock_id, allow_stem=False)
                     if collided or not hit:
                         conflict = True
                     else:
                         hits[hit["uid"]] = hit
                 if kind == "codex" and base.endswith(".lock") and os.path.dirname(t_real) == codex_locks:
-                    hit, collided = find_unique_cand(base[:-5], allow_stem=False)
+                    lock_id = base[:-5]
+                    if probe_token_files(lock_id):
+                        conflict = True
+                    hit, collided = find_unique_cand(lock_id, allow_stem=False)
                     if collided or not hit:
                         conflict = True
                     else:
@@ -764,6 +902,28 @@ def resolve_by_pid(pid):
     if len(hits) == 1:
         return (next(iter(hits.values())), False)
     return (None, False)
+
+def resolve_by_argv(hint):
+    if not hint:
+        return (None, False)
+    foreign = probe_token_files(hint)
+    hit, collided = find_unique_cand(hint, allow_stem=True)
+    if foreign or collided:
+        return (None, True)
+    return (hit, False)
+
+# Independently verify PID and argv evidence BEFORE finalizing candidate list & 12-item UI picker summary
+pid_hit, pid_conflict = resolve_by_pid(fg_pid) if fg_pid > 0 else (None, False)
+argv_hit, argv_collided = resolve_by_argv(argv_hint) if argv_hint else (None, False)
+
+if agy_con is not None:
+    try:
+        agy_con.close()
+    except Exception:
+        pass
+
+candidates = sorted(cand_map.values(), key=lambda c: c["mtimeMs"], reverse=True)
+summary = [{"uid": c["uid"], "id": c["id"], "label": c["label"], "updated": fmt_mtime(c["mtimeMs"])} for c in candidates[:12]]
 
 chosen = None
 bound_by = ""
@@ -786,8 +946,6 @@ if pinned_uid:
         sys.exit(0)
 
 if not chosen:
-    argv_hit, argv_collided = find_unique_cand(argv_hint, allow_stem=True) if argv_hint else (None, False)
-    pid_hit, pid_conflict = resolve_by_pid(fg_pid) if fg_pid > 0 else (None, False)
     if argv_collided or pid_conflict:
         chosen = None
     elif argv_hint and pid_hit:
@@ -988,11 +1146,11 @@ function readBoundedJson(file, maxBytes = 16384) {
 const home = os.homedir();
 
 function walk(dir, depth, matchFn, out = []) {
-  if (depth < 0 || out.length >= 400 || !fs.existsSync(dir)) return out;
+  if (depth < 0 || out.length >= 5000 || !fs.existsSync(dir)) return out;
   let entries = [];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
-    if (out.length >= 400) break;
+    if (out.length >= 5000) break;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) walk(full, depth - 1, matchFn, out);
     else if (matchFn(full, e.name)) {
@@ -1124,7 +1282,163 @@ function parsePi(file) {
 }
 
 const liveProcInst = getProcInst(fgPid);
-const candidates = [];
+const candMap = new Map();
+const deadlineMs = Date.now() + 3000;
+
+function addCand(c) {
+  if (c && c.uid) candMap.set(c.uid, c);
+}
+
+let realBrain = "";
+let agyDb = null;
+
+function inspectAgyRow(cid, rtitle, wsRaw, activeFlag) {
+  if (!realBrain || typeof cid !== "string" || !UUID_RE.test(cid)) {
+    return { valid: false, cwdMatch: false, cand: null };
+  }
+  let uris = [];
+  try { uris = JSON.parse(wsRaw || "[]"); } catch {}
+  const normUris = uris.map(normPath).filter(Boolean);
+  const cwdMatch = normUris.includes(targetCwd);
+  const cdir = safeSubpath(realBrain, cid, true);
+  if (!cdir) return { valid: false, cwdMatch: false, cand: null };
+  const rawP1 = path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl");
+  const rawP2 = path.join(cdir, ".system_generated", "logs", "transcript.jsonl");
+  let p1Exists = false, p2Exists = false, sgExists = false, lgExists = false;
+  try { fs.lstatSync(rawP1); p1Exists = true; } catch {}
+  try { fs.lstatSync(rawP2); p2Exists = true; } catch {}
+  const sgRaw = path.join(cdir, ".system_generated");
+  const lgRaw = path.join(sgRaw, "logs");
+  try { fs.lstatSync(sgRaw); sgExists = true; } catch {}
+  try { fs.lstatSync(lgRaw); lgExists = true; } catch {}
+  if (sgExists && !safeSubpath(realBrain, cid + "/.system_generated", true)) {
+    return { valid: false, cwdMatch: false, cand: null };
+  }
+  if (lgExists && !safeSubpath(realBrain, cid + "/.system_generated/logs", true)) {
+    return { valid: false, cwdMatch: false, cand: null };
+  }
+  const f1 = p1Exists ? safeSubpath(realBrain, cid + "/.system_generated/logs/transcript_full.jsonl", false) : null;
+  const f2 = p2Exists ? safeSubpath(realBrain, cid + "/.system_generated/logs/transcript.jsonl", false) : null;
+  if ((p1Exists && !f1) || (p2Exists && !f2)) return { valid: false, cwdMatch: false, cand: null };
+  const realF = f1 || f2;
+  if (!realF && !Boolean(activeFlag)) return { valid: false, cwdMatch: false, cand: null };
+  const mtimeMs = Math.trunc(fs.statSync(realF || cdir).mtimeMs);
+  const lbl = String(rtitle || "").trim() || ("Conversation " + cid.slice(0, 8));
+  return {
+    valid: true,
+    cwdMatch,
+    cand: { uid: makeUid(cdir), id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) },
+  };
+}
+
+function lookupAgyCid(cid) {
+  if (!agyDb || typeof cid !== "string" || !UUID_RE.test(cid)) {
+    return { valid: false, cwdMatch: false, cand: null };
+  }
+  try {
+    const r = agyDb.prepare(
+      "SELECT conversation_id, title, workspace_uris, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? AND nesting_depth = 0"
+    ).get(cid);
+    if (!r) return { valid: false, cwdMatch: false, cand: null };
+    return inspectAgyRow(String(r.conversation_id || ""), r.title, r.workspace_uris, r.not_fully_idle);
+  } catch {
+    return { valid: false, cwdMatch: false, cand: null };
+  }
+}
+
+const codexRoot = path.join(home, ".codex", "sessions");
+const claudeRoot = path.join(home, ".claude", "projects");
+const subDir = kind === "pi" ? ".pi" : ".omp";
+const piRoot = path.join(home, subDir, "agent", "sessions");
+let allFiles = [];
+
+function inspectCodexFile(f, mtimeHint = 0) {
+  const realF = safeUnderRoot(f, codexRoot);
+  if (!realF) return { valid: false, cwdMatch: false, cand: null };
+  const stem = path.basename(realF, ".jsonl");
+  for (const line of readHeadLines(realF, 16384, 10)) {
+    try {
+      const o = JSON.parse(line);
+      if (o.type === "session_meta") {
+        const sid = String((o.payload && o.payload.id) || stem).trim();
+        if (!SAFE_ID_RE.test(sid)) return { valid: false, cwdMatch: false, cand: null };
+        const cwdMatch = (normPath(o.payload && o.payload.cwd) === targetCwd);
+        const mtimeMs = Math.trunc(mtimeHint || fs.statSync(realF).mtimeMs);
+        return {
+          valid: true,
+          cwdMatch,
+          cand: { uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Codex " + fmtMtime(mtimeMs) },
+        };
+      }
+    } catch {}
+  }
+  return { valid: false, cwdMatch: false, cand: null };
+}
+
+function inspectClaudeFile(f, mtimeHint = 0) {
+  const realF = safeUnderRoot(f, claudeRoot);
+  if (!realF) return { valid: false, cwdMatch: false, cand: null };
+  const stem = path.basename(realF, ".jsonl");
+  let cwdMatch = false;
+  let seenCwd = false;
+  let sid = stem;
+  for (const line of readHeadLines(realF, 32768, 30)) {
+    if (!line.includes('"cwd"')) continue;
+    try {
+      const o = JSON.parse(line);
+      if (typeof o.cwd === "string" && o.cwd.trim()) {
+        seenCwd = true;
+        cwdMatch = (normPath(o.cwd) === targetCwd);
+        if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
+        break;
+      }
+    } catch {}
+  }
+  if (!seenCwd) {
+    for (const line of readTailLines(realF, 131072)) {
+      if (!line.includes('"cwd"')) continue;
+      try {
+        const o = JSON.parse(line);
+        if (typeof o.cwd === "string" && o.cwd.trim()) {
+          seenCwd = true;
+          cwdMatch = (normPath(o.cwd) === targetCwd);
+          if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (!seenCwd || !SAFE_ID_RE.test(sid)) return { valid: false, cwdMatch: false, cand: null };
+  const mtimeMs = Math.trunc(mtimeHint || fs.statSync(realF).mtimeMs);
+  return {
+    valid: true,
+    cwdMatch,
+    cand: { uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Claude " + fmtMtime(mtimeMs) },
+  };
+}
+
+function inspectPiFile(f, mtimeHint = 0) {
+  const realF = safeUnderRoot(f, piRoot);
+  if (!realF) return { valid: false, cwdMatch: false, cand: null };
+  const stem = path.basename(realF, ".jsonl");
+  for (const line of readHeadLines(realF, 16384, 10)) {
+    try {
+      const o = JSON.parse(line);
+      if (o.type === "session") {
+        const sid = (typeof o.id === "string" && o.id.trim()) ? o.id.trim() : stem;
+        if (!SAFE_ID_RE.test(sid)) return { valid: false, cwdMatch: false, cand: null };
+        const cwdMatch = (normPath(o.cwd) === targetCwd);
+        const mtimeMs = Math.trunc(mtimeHint || fs.statSync(realF).mtimeMs);
+        return {
+          valid: true,
+          cwdMatch,
+          cand: { uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: kind.toUpperCase() + " " + fmtMtime(mtimeMs) },
+        };
+      }
+    } catch {}
+  }
+  return { valid: false, cwdMatch: false, cand: null };
+}
 
 if (kind === "agy") {
   const dbPath = path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db");
@@ -1137,151 +1451,125 @@ if (kind === "agy") {
       process.exit(2);
     }
     try {
-      const realBrain = fs.realpathSync(brainDir);
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      const rows = db.prepare(
-        "SELECT conversation_id, title, workspace_uris, step_count, not_fully_idle FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 60"
+      realBrain = fs.realpathSync(brainDir);
+      agyDb = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = agyDb.prepare(
+        "SELECT conversation_id, title, workspace_uris, not_fully_idle FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 5000"
       ).all();
-      db.close();
       for (const r of rows) {
-        const cid = String(r.conversation_id || "");
-        if (!UUID_RE.test(cid)) continue;
-        let uris = [];
-        try { uris = JSON.parse(r.workspace_uris || "[]"); } catch {}
-        const normUris = uris.map(normPath).filter(Boolean);
-        if (!normUris.includes(targetCwd)) continue;
-        const cdir = safeSubpath(realBrain, cid, true);
-        if (!cdir) continue;
-        const rawP1 = path.join(cdir, ".system_generated", "logs", "transcript_full.jsonl");
-        const rawP2 = path.join(cdir, ".system_generated", "logs", "transcript.jsonl");
-        let p1Exists = false, p2Exists = false, sgExists = false, lgExists = false;
-        try { fs.lstatSync(rawP1); p1Exists = true; } catch {}
-        try { fs.lstatSync(rawP2); p2Exists = true; } catch {}
-        const sgRaw = path.join(cdir, ".system_generated");
-        const lgRaw = path.join(sgRaw, "logs");
-        try { fs.lstatSync(sgRaw); sgExists = true; } catch {}
-        try { fs.lstatSync(lgRaw); lgExists = true; } catch {}
-        if (sgExists && !safeSubpath(realBrain, cid + "/.system_generated", true)) continue;
-        if (lgExists && !safeSubpath(realBrain, cid + "/.system_generated/logs", true)) continue;
-        const f1 = p1Exists ? safeSubpath(realBrain, cid + "/.system_generated/logs/transcript_full.jsonl", false) : null;
-        const f2 = p2Exists ? safeSubpath(realBrain, cid + "/.system_generated/logs/transcript.jsonl", false) : null;
-        if ((p1Exists && !f1) || (p2Exists && !f2)) continue;
-        const realF = f1 || f2;
-        if (!realF && !Boolean(r.not_fully_idle)) continue;
-        const mtimeMs = Math.trunc(fs.statSync(realF || cdir).mtimeMs);
-        const lbl = String(r.title || "").trim() || ("Conversation " + cid.slice(0, 8));
-        // Always derive Antigravity UID from verified conversation directory cdir so first reply creation never changes UID
-        candidates.push({ uid: makeUid(cdir), id: cid, stem: cid, file: realF, mtimeMs, label: lbl.slice(0, 80) });
+        const info = inspectAgyRow(String(r.conversation_id || ""), r.title, r.workspace_uris, r.not_fully_idle);
+        if (info.valid && info.cwdMatch) addCand(info.cand);
       }
-    } catch {}
+    } catch {
+      candMap.clear();
+    }
   }
 } else if (kind === "codex") {
-  const codexRoot = path.join(home, ".codex", "sessions");
-  const files = walk(codexRoot, 4, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
-  for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, codexRoot);
-    if (!realF) continue;
-    const stem = path.basename(realF, ".jsonl");
-    let matched = false;
-    let sid = "";
-    for (const line of readHeadLines(realF, 65536, 10)) {
-      try {
-        const o = JSON.parse(line);
-        if (o.type === "session_meta") {
-          matched = (normPath(o.payload && o.payload.cwd) === targetCwd);
-          sid = String((o.payload && o.payload.id) || stem).trim();
-          break;
-        }
-      } catch {}
-    }
-    if (matched && SAFE_ID_RE.test(sid)) {
-      const mtimeMs = Math.trunc(c.mtime);
-      candidates.push({ uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Codex " + fmtMtime(mtimeMs) });
-    }
+  allFiles = walk(codexRoot, 4, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
+  for (let i = 0; i < allFiles.length; i++) {
+    if ((i & 63) === 0 && Date.now() > deadlineMs) break;
+    const info = inspectCodexFile(allFiles[i].full, allFiles[i].mtime);
+    if (info.valid && info.cwdMatch) addCand(info.cand);
   }
 } else if (kind === "claude") {
-  const claudeRoot = path.join(home, ".claude", "projects");
-  const files = walk(claudeRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
-  for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, claudeRoot);
-    if (!realF) continue;
-    const stem = path.basename(realF, ".jsonl");
-    let matched = false;
-    let seenCwd = false;
-    let sid = stem;
-    for (const line of readHeadLines(realF, 65536, 30)) {
-      if (!line.includes('"cwd"')) continue;
-      try {
-        const o = JSON.parse(line);
-        if (typeof o.cwd === "string" && o.cwd.trim()) {
-          seenCwd = true;
-          matched = (normPath(o.cwd) === targetCwd);
-          if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
-          break;
-        }
-      } catch {}
-    }
-    if (!seenCwd) {
-      for (const line of readTailLines(realF, 131072)) {
-        if (!line.includes('"cwd"')) continue;
-        try {
-          const o = JSON.parse(line);
-          if (typeof o.cwd === "string" && o.cwd.trim()) {
-            seenCwd = true;
-            matched = (normPath(o.cwd) === targetCwd);
-            if (typeof o.sessionId === "string" && o.sessionId.trim()) sid = o.sessionId.trim();
-            break;
-          }
-        } catch {}
-      }
-    }
-    if (matched && SAFE_ID_RE.test(sid)) {
-      const mtimeMs = Math.trunc(c.mtime);
-      candidates.push({ uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: "Claude " + fmtMtime(mtimeMs) });
-    }
+  allFiles = walk(claudeRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
+  for (let i = 0; i < allFiles.length; i++) {
+    if ((i & 63) === 0 && Date.now() > deadlineMs) break;
+    const info = inspectClaudeFile(allFiles[i].full, allFiles[i].mtime);
+    if (info.valid && info.cwdMatch) addCand(info.cand);
   }
 } else if (kind === "pi" || kind === "omp") {
-  const subDir = kind === "pi" ? ".pi" : ".omp";
-  const piRoot = path.join(home, subDir, "agent", "sessions");
-  const files = walk(piRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
-  for (const c of files.slice(0, 40)) {
-    const realF = safeUnderRoot(c.full, piRoot);
-    if (!realF) continue;
-    const stem = path.basename(realF, ".jsonl");
-    let matched = false;
-    let sid = stem;
-    for (const line of readHeadLines(realF, 65536, 10)) {
-      try {
-        const o = JSON.parse(line);
-        if (o.type === "session") {
-          matched = (normPath(o.cwd) === targetCwd);
-          if (typeof o.id === "string" && o.id.trim()) sid = o.id.trim();
-          break;
-        }
-      } catch {}
-    }
-    if (matched && SAFE_ID_RE.test(sid)) {
-      const mtimeMs = Math.trunc(c.mtime);
-      candidates.push({ uid: makeUid(realF), id: sid, stem, file: realF, mtimeMs, label: kind.toUpperCase() + " " + fmtMtime(mtimeMs) });
-    }
+  allFiles = walk(piRoot, 2, (_, n) => n.endsWith(".jsonl")).sort((a, b) => b.mtime - a.mtime);
+  for (let i = 0; i < allFiles.length; i++) {
+    if ((i & 63) === 0 && Date.now() > deadlineMs) break;
+    const info = inspectPiFile(allFiles[i].full, allFiles[i].mtime);
+    if (info.valid && info.cwdMatch) addCand(info.cand);
   }
 }
 
-candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-const summary = candidates.slice(0, 12).map(c => ({ uid: c.uid, id: c.id, label: c.label, updated: fmtMtime(c.mtimeMs) }));
+function probeTokenFiles(tok) {
+  let foreign = false;
+  if (!tok || !SAFE_ID_RE.test(tok)) return false;
+  if (kind === "agy" && UUID_RE.test(tok)) {
+    const info = lookupAgyCid(tok);
+    if (info.valid) {
+      if (info.cwdMatch) addCand(info.cand);
+      else foreign = true;
+    }
+  } else if (kind === "claude" && fs.existsSync(claudeRoot)) {
+    let dirs = [];
+    try { dirs = fs.readdirSync(claudeRoot, { withFileTypes: true }); } catch {}
+    for (const d of dirs) {
+      if (!d.isDirectory()) continue;
+      const candidatePath = path.join(claudeRoot, d.name, tok + ".jsonl");
+      if (!fs.existsSync(candidatePath)) continue;
+      const info = inspectClaudeFile(candidatePath);
+      if (info.valid) {
+        if (info.cwdMatch) addCand(info.cand);
+        else foreign = true;
+      }
+    }
+  } else if (kind === "codex") {
+    for (const c of allFiles) {
+      const base = path.basename(c.full, ".jsonl");
+      if (base === tok || base.includes(tok)) {
+        const info = inspectCodexFile(c.full, c.mtime);
+        if (info.valid && (info.cand.id === tok || info.cand.stem === tok)) {
+          if (info.cwdMatch) addCand(info.cand);
+          else foreign = true;
+        }
+      }
+    }
+  } else if (kind === "pi" || kind === "omp") {
+    for (const c of allFiles) {
+      const base = path.basename(c.full, ".jsonl");
+      if (base === tok || base.includes(tok)) {
+        const info = inspectPiFile(c.full, c.mtime);
+        if (info.valid && (info.cand.id === tok || info.cand.stem === tok)) {
+          if (info.cwdMatch) addCand(info.cand);
+          else foreign = true;
+        }
+      }
+    }
+  }
+  return foreign;
+}
 
-// Exact-ID priority + multi-match rejection (never picks newest on collision; no suffix matching)
 function findUniqueCand(tok, allowStem = true) {
   if (!tok || !SAFE_ID_RE.test(tok)) return { hit: null, collided: false };
-  const exact = candidates.filter(c => c.id === tok);
+  const cands = Array.from(candMap.values());
+  const exact = cands.filter(c => c.id === tok);
   if (exact.length === 1) return { hit: exact[0], collided: false };
   if (exact.length > 1) return { hit: null, collided: true };
   if (allowStem) {
-    const byStem = candidates.filter(c => c.stem === tok);
+    const byStem = cands.filter(c => c.stem === tok);
     if (byStem.length === 1) return { hit: byStem[0], collided: false };
     if (byStem.length > 1) return { hit: null, collided: true };
   }
   return { hit: null, collided: false };
+}
+
+function isInsideDir(childReal, rootDir) {
+  try {
+    if (!fs.existsSync(rootDir)) return false;
+    const rr = cmpPath(fs.realpathSync(rootDir));
+    const rc = cmpPath(childReal);
+    const rel = path.relative(rr, rc);
+    return Boolean(rel && rel !== "." && !/^\\.\\.(?:[\\\\/]|$)/.test(rel) && !path.isAbsolute(rel));
+  } catch { return false; }
+}
+
+function inspectDirectFd(tReal) {
+  if (!tReal.endsWith(".jsonl")) return null;
+  if (kind === "codex" && isInsideDir(tReal, codexRoot)) return inspectCodexFile(tReal);
+  if (kind === "claude" && isInsideDir(tReal, claudeRoot)) return inspectClaudeFile(tReal);
+  if ((kind === "pi" || kind === "omp") && isInsideDir(tReal, piRoot)) return inspectPiFile(tReal);
+  if (kind === "agy" && realBrain && isInsideDir(tReal, realBrain)) {
+    const rel = path.relative(realBrain, tReal).replace(/\\\\/g, "/");
+    const firstSeg = rel.split("/")[0] || "";
+    if (UUID_RE.test(firstSeg)) return lookupAgyCid(firstSeg);
+  }
+  return null;
 }
 
 function resolveByPid(pid) {
@@ -1297,6 +1585,7 @@ function resolveByPid(pid) {
       if (o && typeof o === "object" && Number(o.pid || 0) === pid) {
         const rawSid = String(o.sessionId || "").trim();
         if (rawSid) {
+          if (probeTokenFiles(rawSid)) conflict = true;
           const res = findUniqueCand(rawSid, false);
           if (res.collided || !res.hit) conflict = true;
           else hits.set(res.hit.uid, res.hit);
@@ -1320,7 +1609,6 @@ function resolveByPid(pid) {
     let presRoot = "", codexLocks = "";
     try { presRoot = fs.realpathSync(path.join(home, ".gemini", "antigravity-cli", "presence")); } catch {}
     try { codexLocks = fs.realpathSync(path.join(home, ".codex", "thread-writer-locks")); } catch {}
-    const fileMap = new Map(candidates.filter(c => c.file).map(c => [c.file, c]));
     for (const p of pids) {
       const fdDir = "/proc/" + p + "/fd";
       let fds = [];
@@ -1328,19 +1616,30 @@ function resolveByPid(pid) {
       for (const n of fds) {
         let tReal = "";
         try { tReal = fs.realpathSync(path.join(fdDir, n)); } catch { continue; }
-        if (fileMap.has(tReal)) {
-          const c = fileMap.get(tReal);
-          hits.set(c.uid, c);
+        const direct = inspectDirectFd(tReal);
+        if (direct !== null) {
+          if (direct.valid) {
+            if (direct.cwdMatch) {
+              addCand(direct.cand);
+              hits.set(direct.cand.uid, direct.cand);
+            } else {
+              conflict = true;
+            }
+          }
           continue;
         }
         const base = path.basename(tReal);
         if (kind === "agy" && presRoot && base.endsWith(".lock") && path.dirname(tReal) === presRoot) {
-          const res = findUniqueCand(base.slice(0, -5), false);
+          const lockId = base.slice(0, -5);
+          if (probeTokenFiles(lockId)) conflict = true;
+          const res = findUniqueCand(lockId, false);
           if (res.collided || !res.hit) conflict = true;
           else hits.set(res.hit.uid, res.hit);
         }
         if (kind === "codex" && codexLocks && base.endsWith(".lock") && path.dirname(tReal) === codexLocks) {
-          const res = findUniqueCand(base.slice(0, -5), false);
+          const lockId = base.slice(0, -5);
+          if (probeTokenFiles(lockId)) conflict = true;
+          const res = findUniqueCand(lockId, false);
           if (res.collided || !res.hit) conflict = true;
           else hits.set(res.hit.uid, res.hit);
         }
@@ -1351,6 +1650,23 @@ function resolveByPid(pid) {
   if (hits.size === 1) return { hit: hits.values().next().value, conflict: false };
   return { hit: null, conflict: false };
 }
+
+function resolveByArgv(hint) {
+  if (!hint) return { hit: null, collided: false };
+  const foreign = probeTokenFiles(hint);
+  const res = findUniqueCand(hint, true);
+  if (foreign || res.collided) return { hit: null, collided: true };
+  return res;
+}
+
+const pidRes = fgPid > 0 ? resolveByPid(fgPid) : { hit: null, conflict: false };
+const argvRes = argvHint ? resolveByArgv(argvHint) : { hit: null, collided: false };
+if (agyDb) {
+  try { agyDb.close(); } catch {}
+}
+
+const candidates = Array.from(candMap.values()).sort((a, b) => b.mtimeMs - a.mtimeMs);
+const summary = candidates.slice(0, 12).map(c => ({ uid: c.uid, id: c.id, label: c.label, updated: fmtMtime(c.mtimeMs) }));
 
 let chosen = null;
 let boundBy = "";
@@ -1382,8 +1698,6 @@ if (pinnedUid) {
 }
 
 if (!chosen) {
-  const argvRes = argvHint ? findUniqueCand(argvHint, true) : { hit: null, collided: false };
-  const pidRes = fgPid > 0 ? resolveByPid(fgPid) : { hit: null, conflict: false };
   if (argvRes.collided || pidRes.conflict) {
     chosen = null;
   } else if (argvHint && pidRes.hit) {
@@ -1544,7 +1858,43 @@ export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
   };
 }
 
-export function lookupPinnedSlot(persistable, slotKey, pinnedMap, ephemeralMap) {
+const SHELL_BINARY_RE = /^(?:bash|sh|zsh|fish|dash|ksh|csh|tcsh|nu|nushell|pwsh|powershell|cmd|elvish|xonsh)(?:\.exe)?$/i;
+
+export function isShellBinary(rawNameOrPath) {
+  if (typeof rawNameOrPath !== "string" || !rawNameOrPath.trim()) return false;
+  const base = rawNameOrPath.trim().replace(/\\/g, "/").split("/").pop() || "";
+  return SHELL_BINARY_RE.test(base);
+}
+
+// Only return a non-zero PID when `foreground.pid` is confirmed to be a live non-shell agent process (never a persistent shell rootPid)
+export function resolveConfirmedAgentPid(info) {
+  const fgPid = Number(info?.foreground?.pid || 0);
+  if (!Number.isFinite(fgPid) || fgPid <= 0) return 0;
+  const fgName = String(info?.foreground?.name || "");
+  const fgArg0 = Array.isArray(info?.foreground?.argv) && info.foreground.argv.length > 0
+    ? String(info.foreground.argv[0] || "")
+    : "";
+  if (isShellBinary(fgName) || (!fgName && isShellBinary(fgArg0))) {
+    return 0;
+  }
+  const rootPid = Number(info?.pid || 0);
+  const rootArg0 = Array.isArray(info?.argv) && info.argv.length > 0 ? String(info.argv[0] || "") : "";
+  if (rootPid > 0 && fgPid === rootPid && isShellBinary(rootArg0) && (!fgArg0 || isShellBinary(fgArg0))) {
+    return 0;
+  }
+  return Math.trunc(fgPid);
+}
+
+export function canApplyWatchResult(st) {
+  if (st.closed || st.loading) return false;
+  if (st.mode !== "auto" && st.mode !== "codes") return false;
+  if (st.reqSeqAtStart !== st.currentReqSeq) return false;
+  if (!st.watchedPaneId || st.watchedPaneId !== st.activePaneIdentity) return false;
+  if (st.currentResolvedPaneId !== st.watchedPaneId) return false;
+  return true;
+}
+
+export function lookupPinnedSlot(persistable, slotKey, currentProcSig, pinnedMap, ephemeralMap) {
   if (!slotKey) return { pinnedUid: "", pinnedProcInst: "" };
   if (persistable) {
     const saved = pinnedMap.get(slotKey);
@@ -1552,9 +1902,12 @@ export function lookupPinnedSlot(persistable, slotKey, pinnedMap, ephemeralMap) 
       return { pinnedUid: saved.uid, pinnedProcInst: saved.procInst };
     }
   }
-  const ephemUid = ephemeralMap.get(slotKey) || "";
-  if (ephemUid) {
-    return { pinnedUid: ephemUid, pinnedProcInst: "__EPHEMERAL__" };
+  const ephem = ephemeralMap.get(slotKey);
+  if (ephem && typeof ephem === "object" && ephem.uid) {
+    if (currentProcSig && ephem.procSig === currentProcSig) {
+      return { pinnedUid: ephem.uid, pinnedProcInst: "__EPHEMERAL__" };
+    }
+    ephemeralMap.delete(slotKey);
   }
   return { pinnedUid: "", pinnedProcInst: "" };
 }
@@ -1770,14 +2123,33 @@ export default class FolioReader extends View {
         ) {
           const target = this.resolveTarget();
           if (target.terminal && target.agentKind && !this.isMachineUnavailable(target.machine)) {
+            const reqSeqAtStart = this.reqSeq;
+            const watchedTerminal = target.terminal;
+            const watchedPaneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
             this.procWatchInFlight = true;
             cxNext.spawn(async (cxAsync) => {
               try {
-                const pInfo = await this.inspectTerminalProcess(target.terminal);
-                if (this.closed || this.loading) return;
-                const sig = this.buildProcSig(target, pInfo);
+                const pInfo = await this.inspectTerminalProcess(watchedTerminal);
+                if (window()?.visible === false) return;
+                const nowTarget = this.resolveTarget();
+                const currentResolvedPaneId = `${nowTarget.machine ?? "local"}|${nowTarget.terminal ?? ""}|${nowTarget.agentKind}|${normPathKey(nowTarget.cwd)}`;
+                if (
+                  !canApplyWatchResult({
+                    closed: this.closed,
+                    loading: this.loading,
+                    mode: this.mode,
+                    reqSeqAtStart,
+                    currentReqSeq: this.reqSeq,
+                    watchedPaneId,
+                    activePaneIdentity: this.activePaneIdentity,
+                    currentResolvedPaneId,
+                  })
+                ) {
+                  return;
+                }
+                const sig = this.buildProcSig(nowTarget, pInfo);
                 if (this.activeProcSig && sig !== this.activeProcSig) {
-                  if (this.currentBindSlot) this.ephemeralPins.delete(this.currentBindSlot);
+                  this.ephemeralPins.clear();
                   this.turns = [];
                   this.turnIdx = 0;
                   this.copiedKey = null;
@@ -1804,29 +2176,29 @@ export default class FolioReader extends View {
 
   buildProcSig(target, procInfo) {
     const effCwd = normPathKey(procInfo.fgCwd || target.cwd);
-    return `${target.machine ?? "local"}|${target.terminal ?? ""}|fg:${procInfo.fgPid}:${procInfo.fgName}|root:${procInfo.rootPid}|c:${procInfo.termCreatedMs}|h:${procInfo.argvHint}|d:${effCwd}`;
+    return `${target.machine ?? "local"}|${target.terminal ?? ""}|ag:${procInfo.agentPid}|fg:${procInfo.fgPid}:${procInfo.fgName}|root:${procInfo.rootPid}|c:${procInfo.termCreatedMs}|h:${procInfo.argvHint}|d:${effCwd}`;
   }
 
   async inspectTerminalProcess(terminalAddr) {
     if (!terminalAddr) {
-      return { fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
+      return { agentPid: 0, fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
     }
     try {
       const r = await hc(["get", "--json", terminalAddr]);
       if (r?.code === 0 && r.stdout) {
         const info = JSON.parse(r.stdout);
+        const agentPid = resolveConfirmedAgentPid(info);
         const fgPid = Number(info?.foreground?.pid || 0);
         const rootPid = Number(info?.pid || 0);
         const fgName = String(info?.foreground?.name || "");
         const termCreatedMs = Number(info?.created_ms || 0);
-        const fgArgv = Array.isArray(info?.foreground?.argv)
+        const fgArgv = agentPid > 0 && Array.isArray(info?.foreground?.argv)
           ? info.foreground.argv
-          : Array.isArray(info?.argv)
-          ? info.argv
           : [];
         const argvHint = extractArgvSessionHint(fgArgv);
         const fgCwd = String(info?.foreground?.cwd || info?.cwd || "");
         return {
+          agentPid,
           fgPid: Number.isFinite(fgPid) && fgPid > 0 ? Math.trunc(fgPid) : 0,
           rootPid: Number.isFinite(rootPid) && rootPid > 0 ? Math.trunc(rootPid) : 0,
           fgName,
@@ -1836,7 +2208,7 @@ export default class FolioReader extends View {
         };
       }
     } catch {}
-    return { fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
+    return { agentPid: 0, fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
   }
 
   async runExtractor(target, procInfo, pinnedUid, pinnedProcInst) {
@@ -1848,8 +2220,9 @@ export default class FolioReader extends View {
     const safeUid = pinnedUid && /^[0-9a-f]{24}$/.test(pinnedUid) ? pinnedUid : "";
     const safeInst = typeof pinnedProcInst === "string" && pinnedProcInst.length <= 160 ? pinnedProcInst : "";
     const safeHint = procInfo.argvHint && SAFE_SESSION_ID_RE.test(procInfo.argvHint) ? procInfo.argvHint : "";
-    const effectivePid = procInfo.fgPid || procInfo.rootPid || 0;
-    const posArgs = [kind, effectiveCwd, String(effectivePid), safeHint, safeUid, safeInst];
+    // Strictly pass confirmed foreground agentPid ONLY (never a persistent shell rootPid)
+    const confirmedPid = procInfo.agentPid || 0;
+    const posArgs = [kind, effectiveCwd, String(confirmedPid), safeHint, safeUid, safeInst];
 
     const opts = target.machine ? { on: target.machine, timeout: 8000 } : { timeout: 8000 };
     const pyArgs = ["-c", PY_EXTRACTOR, "--", ...posArgs];
@@ -1882,6 +2255,7 @@ export default class FolioReader extends View {
 
   clearStaleStateOnPaneSwitch(paneIdentity) {
     if (this.activePaneIdentity && this.activePaneIdentity !== paneIdentity) {
+      this.ephemeralPins.clear();
       this.turns = [];
       this.turnIdx = 0;
       this.copiedKey = null;
@@ -1905,16 +2279,16 @@ export default class FolioReader extends View {
     const target = this.resolveTarget();
     const paneIdentity = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
     const nextKey = `${paneIdentity}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
-    this.lastTargetKey = nextKey;
-    this.pendingReactiveKey = nextKey;
 
     const myReq = ++this.reqSeq;
 
     if (this.mode === "clipboard") {
+      this.pendingReactiveKey = "";
       this.loading = false;
       this.copiedKey = null;
       this.pickingSession = false;
       this.sessionId = "";
+      this.sessionUid = "";
       this.sessionCandidates = [];
       const clamped = clampRawInput(cx.read_from_clipboard() ?? "");
       this.sourceLabel = L.clipSource;
@@ -1936,6 +2310,8 @@ export default class FolioReader extends View {
     }
 
     // Synchronously drop previous pane's turns so stale content is never visible or copyable while refreshing
+    this.lastTargetKey = nextKey;
+    this.pendingReactiveKey = nextKey;
     this.clearStaleStateOnPaneSwitch(paneIdentity);
 
     if (this.isMachineUnavailable(target.machine)) {
@@ -1987,21 +2363,23 @@ export default class FolioReader extends View {
           if (this.closed || myReq !== this.reqSeq) return;
           const procSig = this.buildProcSig(target, procInfo);
           if (this.activeProcSig && this.activeProcSig !== procSig) {
-            if (this.currentBindSlot) this.ephemeralPins.delete(this.currentBindSlot);
+            this.ephemeralPins.clear();
             this.turns = [];
             this.turnIdx = 0;
             this.copiedKey = null;
             this.sessionId = "";
+            this.sessionUid = "";
             this.boundBy = "";
             this.pickingSession = false;
           }
           this.activeProcSig = procSig;
 
           const effectiveCwd = procInfo.fgCwd || target.cwd;
-          const effectivePid = procInfo.fgPid || procInfo.rootPid || 0;
-          const persistable = effectivePid > 0;
+          const confirmedAgentPid = procInfo.agentPid || 0;
+          // Persist ONLY when we have a confirmed non-shell foreground agent PID (never bind persistently to a shell rootPid)
+          const persistable = confirmedAgentPid > 0;
           const bindSlot = persistable
-            ? `${target.machine ?? "local"}|${target.terminal ?? ""}|pid:${effectivePid}|${target.agentKind}|${normPathKey(effectiveCwd)}`
+            ? `${target.machine ?? "local"}|${target.terminal ?? ""}|agentpid:${confirmedAgentPid}|${target.agentKind}|${normPathKey(effectiveCwd)}`
             : `${target.machine ?? "local"}|${target.terminal ?? ""}|ephem:${procInfo.termCreatedMs}|${target.agentKind}|${normPathKey(effectiveCwd)}`;
           if (this.currentBindSlot && this.currentBindSlot !== bindSlot) {
             this.ephemeralPins.delete(this.currentBindSlot);
@@ -2018,6 +2396,7 @@ export default class FolioReader extends View {
           const { pinnedUid, pinnedProcInst } = lookupPinnedSlot(
             persistable,
             bindSlot,
+            procSig,
             this.pinnedSessions,
             this.ephemeralPins
           );
@@ -2094,7 +2473,7 @@ export default class FolioReader extends View {
       this.savePinnedSession(this.currentBindSlot, candUid, this.currentProcInst);
     } else {
       this.deletePinnedSession(this.currentBindSlot);
-      this.ephemeralPins.set(this.currentBindSlot, candUid);
+      this.ephemeralPins.set(this.currentBindSlot, { uid: candUid, procSig: this.activeProcSig });
     }
     this.pickingSession = false;
     this.turns = [];
@@ -2421,11 +2800,13 @@ export default class FolioReader extends View {
         liveAgentKind = target.agentKind;
         const paneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
         if (this.activePaneIdentity && paneId !== this.activePaneIdentity) {
+          this.ephemeralPins.clear();
           this.turns = [];
           this.turnIdx = 0;
           this.copiedKey = null;
           this.error = null;
           this.sessionId = "";
+          this.sessionUid = "";
           this.sessionCandidates = [];
           this.pickingSession = false;
           this.activeProcSig = "";
@@ -2435,7 +2816,12 @@ export default class FolioReader extends View {
           this.pendingReactiveKey = liveKey;
           const immediate = paneId !== this.activePaneIdentity;
           cx.timer.after(immediate ? 20 : 280, (cx2) => {
-            if (!this.closed && this.pendingReactiveKey === liveKey && liveKey !== this.lastTargetKey) {
+            if (
+              !this.closed &&
+              (this.mode === "auto" || this.mode === "codes") &&
+              this.pendingReactiveKey === liveKey &&
+              liveKey !== this.lastTargetKey
+            ) {
               this.refresh(cx2, immediate);
             }
           });
