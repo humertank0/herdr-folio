@@ -202,6 +202,11 @@ const AGY_VALUE_FLAGS = new Set([
   "-model",
   "--output-format",
   "-output-format",
+  "-p",
+  "--print",
+  "-print",
+  "--prompt",
+  "-prompt",
   "--print-timeout",
   "-print-timeout",
   "--project",
@@ -456,10 +461,8 @@ function parseAgentSessionArgs(kind, agentArgs, cleanToken) {
         continue;
       }
       if (AGY_SESSION_FLAGS.has(a)) {
-        const nextTok = i + 1 < agentArgs.length ? String(agentArgs[i + 1] ?? "").trim() : "";
-        if (nextTok && !nextTok.startsWith("-")) {
-          i += 1;
-          convId = cleanToken(nextTok, false);
+        if (i + 1 < agentArgs.length) {
+          convId = cleanToken(agentArgs[++i], false);
         } else {
           convId = "";
         }
