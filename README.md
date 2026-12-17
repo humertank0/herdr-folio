@@ -14,7 +14,7 @@ English · [简体中文](README.zh-CN.md)
 
 Terminal coding agents (`agy`, `claude`, `codex`, `pi`, `omp`) draw code blocks inside indented TUI boxes and hard-wrap long lines at the terminal edge. Drag-selecting a multi-line `bash` or `PowerShell` command copies fake line breaks and leading box spaces that break your command when pasted.
 
-**Folio** sits inside Herdr as a zero-daemon, pure-JS native mod (<25 KB, zero open ports, works on **Windows, macOS, Linux, WSL2, and remote SSH machines**):
+**Folio** sits inside Herdr as a zero-daemon, single-file pure-JS native mod (zero dependencies, zero open ports, works on **Windows, macOS, Linux, WSL2, and remote SSH machines**):
 
 - **Lossless raw Markdown**: Reads the last 10 raw unwrapped assistant replies directly from **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, **Pi**, and **oh-my-pi**—locally or across remote SSH / WSL spaces.
 - **Obsidian code cards**: Every fenced code block gets its own header bar with language badge, line count, **`Copy`** button (`1`–`9` hotkeys supported), and an automatic **`Copy 1-line`** button for `\` or `` ` `` multi-line shell continuations.
