@@ -31,7 +31,7 @@ Terminal coding agents (`agy`, `claude`, `codex`, `pi`, `omp`) draw code blocks 
 Paste this into any coding agent:
 
 ```text
-Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humertank/herdr-folio
+Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humertank0/herdr-folio
 ```
 
 ### Option 2: One-line script
@@ -39,14 +39,14 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humert
 **Windows (PowerShell):**
 
 ```powershell
-git clone https://github.com/humertank/herdr-folio.git
+git clone https://github.com/humertank0/herdr-folio.git
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\herdr-folio\install.ps1
 ```
 
 **macOS / Linux:**
 
 ```bash
-git clone https://github.com/humertank/herdr-folio.git
+git clone https://github.com/humertank0/herdr-folio.git
 sh ./herdr-folio/install.sh
 ```
 

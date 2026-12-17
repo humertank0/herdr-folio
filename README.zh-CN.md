@@ -30,7 +30,7 @@
 在任意 Agent 里发送：
 
 ```text
-Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humertank/herdr-folio
+Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humertank0/herdr-folio
 ```
 
 ### 方式二：脚本一键安装（不覆盖你已有快捷键）
@@ -38,14 +38,14 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humert
 **Windows (PowerShell):**
 
 ```powershell
-git clone https://github.com/humertank/herdr-folio.git
+git clone https://github.com/humertank0/herdr-folio.git
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\herdr-folio\install.ps1
 ```
 
 **macOS / Linux:**
 
 ```bash
-git clone https://github.com/humertank/herdr-folio.git
+git clone https://github.com/humertank0/herdr-folio.git
 sh ./herdr-folio/install.sh
 ```
 
