@@ -719,7 +719,8 @@ const I18N = {
     detecting: "Detecting…",
     syncing: "Syncing…",
     localWin: "This computer",
-    full: "Full View",
+    full: "Code Cards",
+    markdown: "Markdown",
     codes: (n) => `Code Only (${n})`,
     clip: "Clipboard",
     term: "Terminal",
@@ -763,7 +764,8 @@ const I18N = {
     detecting: "检测中…",
     syncing: "同步中…",
     localWin: "本机",
-    full: "完整排版",
+    full: "代码卡片",
+    markdown: "Markdown",
     codes: (n) => `仅代码块 (${n})`,
     clip: "剪贴板",
     term: "终端清洗",
@@ -2925,7 +2927,7 @@ export function cleanTerminalText(raw) {
 export default class FolioReader extends View {
   init(_props, cx) {
     this.lang = detectDefaultLang();
-    this.mode = "auto"; // "auto" | "codes" | "clipboard" | "terminal"
+    this.mode = "auto"; // "auto" | "markdown" | "codes" | "clipboard" | "terminal"
     this.turns = [];
     this.turnIdx = 0;
     this.sourceLabel = I18N[this.lang].detecting;
@@ -3852,7 +3854,22 @@ export default class FolioReader extends View {
     // Strict 800-line total budget across all rendered code cards (never exceeds MAX_TOTAL_CODE_LINES)
     let remainingLines = MAX_TOTAL_CODE_LINES;
     const hotkeyShownCodes = new Map();
-    const renderedSegmentNodes = visibleSegments.map((seg, idx) => {
+    const renderedSegmentNodes =
+      this.mode === "markdown" && current
+        ? [
+            div()
+              .id(`markdown-${turnKey}`)
+              .px(2)
+              .child(
+                TextView.markdown(
+                  `tv-full-md-${this.rev}-${turnKey}`,
+                  sanitizeText(current.text).slice(0, MAX_TURN_CHARS)
+                )
+                  .selectable(true)
+                  .raw_html(false)
+              ),
+          ]
+        : visibleSegments.map((seg, idx) => {
       if (seg.kind === "code") {
         const built = this.renderCodeCard(t, seg, turnKey, monoFont, remainingLines);
         remainingLines = Math.max(0, remainingLines - built.usedLines);
@@ -3869,7 +3886,7 @@ export default class FolioReader extends View {
             .selectable(true)
             .raw_html(false)
         );
-    });
+        });
 
     const canSwitchSession =
       this.mode !== "clipboard" &&
@@ -3959,6 +3976,12 @@ export default class FolioReader extends View {
               .child(
                 this.pill(t, "mode-auto", L.full, this.mode === "auto", (_e, cx2) => {
                   this.mode = "auto";
+                  this.refresh(cx2, true);
+                })
+              )
+              .child(
+                this.pill(t, "mode-markdown", L.markdown, this.mode === "markdown", (_e, cx2) => {
+                  this.mode = "markdown";
                   this.refresh(cx2, true);
                 })
               )
