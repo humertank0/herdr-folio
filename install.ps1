@@ -4,6 +4,27 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+function Move-AtomicFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    if ([System.IO.File]::Exists($Destination)) {
+        $backup = "$Destination.bak.$PID"
+        try {
+            [System.IO.File]::Replace($Source, $Destination, $backup, $true)
+        } finally {
+            if ([System.IO.File]::Exists($backup)) {
+                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } else {
+        [System.IO.File]::Move($Source, $Destination)
+    }
+}
+
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $modsDir = Join-Path $HomeDir "mods"
 $dstMod = Join-Path $modsDir "folio"
@@ -25,7 +46,7 @@ foreach ($fileName in @("mod.json", "main.js", ".herdr-folio")) {
     $dstFile = Join-Path $dstMod $fileName
     try {
         Copy-Item -LiteralPath $srcFile -Destination $tmpFile -Force
-        [System.IO.File]::Move($tmpFile, $dstFile, $true)
+        Move-AtomicFile -Source $tmpFile -Destination $dstFile
     } finally {
         if (Test-Path -LiteralPath $tmpFile) {
             Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
@@ -119,7 +140,7 @@ try {
         $writeStream.Close()
     }
 
-    [System.IO.File]::Move($keysTmp, $keysPath, $true)
+    Move-AtomicFile -Source $keysTmp -Destination $keysPath
 } finally {
     if (Test-Path -LiteralPath $keysTmp) {
         Remove-Item -LiteralPath $keysTmp -Force -ErrorAction SilentlyContinue

@@ -17,8 +17,7 @@ Terminal coding agents (`agy`, `claude`, `codex`, `pi`, `omp`) draw code blocks 
 **Folio** sits inside Herdr as a zero-daemon, single-file pure-JS native mod (zero dependencies, zero open ports, works on **Windows, macOS, Linux, WSL2, and remote SSH machines**):
 
 - **Lossless raw Markdown**: Reads the last 10 raw unwrapped assistant replies directly from **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, **Pi**, and **oh-my-pi**—locally or across remote SSH / WSL spaces.
-- **Obsidian code cards**: Every fenced code block gets its own header bar with language badge, line count, **`Copy`** button (`1`–`9` hotkeys supported), and an automatic **`Copy 1-line`** button for `\` or `` ` `` multi-line shell continuations.
-- **Full Markdown reader**: Switch to the Markdown view to render the complete assistant reply with headings, lists, quotes, links, emphasis, tables, and fenced code in one selectable Obsidian-style document.
+- **Full Markdown reader**: The popup opens the complete assistant reply as one selectable Obsidian-style document with headings, lists, quotes, links, emphasis, tables, and fenced code.
 - **Popup or Dual-Pane WebUI feel**: Press ``Alt + ` `` (or `Ctrl + Shift + Y`) for an instant overlay, or click **`◫ Split Right`** to dock Folio beside your terminal like an Obsidian split pane.
 - **Universal fallbacks**: Includes **Clipboard** mode (splits `/copy` Markdown into individual copyable code cards) and **Terminal** mode (strips TUI borders `│`/`┃` from any terminal screen).
 - **Bilingual UI**: Built-in **EN / 中文** one-click switch.
@@ -52,6 +51,17 @@ sh ./herdr-folio/install.sh
 ```
 
 Changes hot-reload inside Herdr within a second—no restart required.
+
+### Update
+
+From the cloned repository, pull the latest commit and run the installer again.
+
+```powershell
+git pull --ff-only
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+On macOS, Linux, or WSL, run `git pull --ff-only` followed by `sh ./install.sh`.
 
 ---
 

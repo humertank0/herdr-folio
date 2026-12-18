@@ -19,10 +19,6 @@ import {
 } from "herdr";
 
 export const MAX_TURN_CHARS = 80000;
-export const MAX_SEGMENTS = 60;
-export const MAX_CODE_CARD_LINES = 400;
-export const MAX_TOTAL_CODE_LINES = 800;
-export const MAX_CODE_LINE_CHARS = 4000;
 
 // Strict allowlist of recognized coding agents; never pass arbitrary terminal-reported strings to child processes
 const KNOWN_AGENT_MAP = new Map([
@@ -719,9 +715,7 @@ const I18N = {
     detecting: "Detecting…",
     syncing: "Syncing…",
     localWin: "This computer",
-    full: "Code Cards",
     markdown: "Markdown",
-    codes: (n) => `Code Only (${n})`,
     clip: "Clipboard",
     term: "Terminal",
     older: "◀ Prev",
@@ -745,6 +739,7 @@ const I18N = {
     offline: (m) => `Machine "${m}" is currently unreachable. Switch to Clipboard mode or reconnect.`,
     notAgent: "The focused pane is not a supported coding agent (agy, claude, codex, pi, omp). Switch to Terminal or Clipboard mode.",
     noCwdMatch: (a) => `No ${a.toUpperCase()} transcript matched this pane's exact working folder. Switch to Terminal or Clipboard mode.`,
+    noActiveAgent: (a) => `Could not identify the foreground ${a.toUpperCase()} process. Focus its terminal and refresh.`,
     ambiguousTitle: (a) => `Cannot verify ${a.toUpperCase()} session ID automatically. Pick the session for this terminal:`,
     switchSession: (shortId) => `#${shortId} ▾`,
     cancelPick: "Cancel",
@@ -756,7 +751,7 @@ const I18N = {
     cardFoldedBanner: (total) => `⚠ Page preview reached the 800-line limit; this ${total}-line block is folded to keep UI responsive.`,
     rawTruncBanner: "⚠ Input exceeded 80,000 characters and was truncated to keep UI responsive.",
     empty: "Nothing to show yet.",
-    hint: "Click Copy (or press 1-9) to copy unwrapped code · [ / ] switches turns · r refreshes",
+    hint: "Markdown view · [ / ] switches turns · r refreshes",
     langBtn: "中文",
   },
   zh: {
@@ -764,9 +759,7 @@ const I18N = {
     detecting: "检测中…",
     syncing: "同步中…",
     localWin: "本机",
-    full: "代码卡片",
     markdown: "Markdown",
-    codes: (n) => `仅代码块 (${n})`,
     clip: "剪贴板",
     term: "终端清洗",
     older: "◀ 旧",
@@ -790,6 +783,7 @@ const I18N = {
     offline: (m) => `远端机器 "${m}" 当前未连接或不可达，可切换到「剪贴板」模式使用。`,
     notAgent: "当前焦点终端不是受支持的 Agent 会话（agy / claude / codex / pi / omp），已禁止跨会话读取；可切换到「终端清洗」或「剪贴板」模式。",
     noCwdMatch: (a) => `未找到与当前工作目录精确匹配的 ${a.toUpperCase()} 会话记录（绝不跨目录回退读取）；可切换到「终端清洗」或「剪贴板」模式。`,
+    noActiveAgent: (a) => `无法确认前台 ${a.toUpperCase()} 进程。请聚焦对应终端后刷新。`,
     ambiguousTitle: (a) => `未能通过进程凭据自动确认当前终端的 ${a.toUpperCase()} 会话 ID，请点击选择要绑定的会话：`,
     switchSession: (shortId) => `#${shortId} ▾`,
     cancelPick: "取消切换",
@@ -801,7 +795,7 @@ const I18N = {
     cardFoldedBanner: (total) => `⚠ 整页代码预览已达 800 行上限，当前卡片（共 ${total} 行）已折叠以防界面卡顿。`,
     rawTruncBanner: "⚠ 输入内容超过 80,000 字符上限，已自动截断以防界面卡顿。",
     empty: "暂无内容。",
-    hint: "点击右上角「复制代码」或按数字键 1-9 秒复制无折行纯净命令 · 按 [ / ] 切换历史回复 · r 刷新",
+    hint: "Markdown 阅读 · 按 [ / ] 切换历史回复 · r 刷新",
     langBtn: "EN",
   },
 };
@@ -849,6 +843,8 @@ export function clampRawInput(raw) {
   return { text: clean, truncated: false };
 }
 
+// Some Linux Codex builds restrict /proc/<pid>/cwd and fd. Herdr then
+// omits foreground, even while the terminal's foreground group is live.
 // Strict session-ID & workspace-bound Python extractor:
 // Args after `--`: <kind> <cwd> <fg_pid> <argv_hint> <pinned_uid> <pinned_proc_inst>
 export const PY_EXTRACTOR = `
@@ -1375,7 +1371,7 @@ elif kind in ("pi", "omp"):
         if info["valid"] and info["cwdMatch"]:
             add_cand(info["cand"])
 
-def probe_token_files(tok):
+def probe_token_files(tok, permit_foreign=False):
     # Independently locate any session matching tok even if all_files exceeded the scan deadline
     foreign = False
     if not tok or not SAFE_ID_RE.match(tok):
@@ -1383,7 +1379,7 @@ def probe_token_files(tok):
     if kind == "agy" and UUID_RE.match(tok):
         info = lookup_agy_cid(tok)
         if info["valid"]:
-            if info["cwdMatch"]:
+            if info["cwdMatch"] or permit_foreign:
                 add_cand(info["cand"])
             else:
                 foreign = True
@@ -1391,7 +1387,7 @@ def probe_token_files(tok):
         for f in glob.glob(os.path.join(claude_root, "*", f"{tok}.jsonl")):
             info = inspect_claude_file(f)
             if info["valid"]:
-                if info["cwdMatch"]:
+                if info["cwdMatch"] or permit_foreign:
                     add_cand(info["cand"])
                 else:
                     foreign = True
@@ -1401,7 +1397,7 @@ def probe_token_files(tok):
             if base == tok or tok in base:
                 info = inspect_codex_file(f)
                 if info["valid"] and (info["cand"]["id"] == tok or info["cand"]["stem"] == tok):
-                    if info["cwdMatch"]:
+                    if info["cwdMatch"] or permit_foreign:
                         add_cand(info["cand"])
                     else:
                         foreign = True
@@ -1411,7 +1407,7 @@ def probe_token_files(tok):
             if base == tok or tok in base:
                 info = inspect_pi_file(f)
                 if info["valid"] and (info["cand"]["id"] == tok or info["cand"]["stem"] == tok):
-                    if info["cwdMatch"]:
+                    if info["cwdMatch"] or permit_foreign:
                         add_cand(info["cand"])
                     else:
                         foreign = True
@@ -1508,7 +1504,8 @@ def resolve_by_pid(pid):
                     continue
                 direct = inspect_direct_fd(t_real)
                 if direct is not None:
-                    if direct["valid"] and direct["cwdMatch"]:
+                    resumed = kind == "codex" and direct["valid"] and direct["cand"]["id"] == argv_hint
+                    if direct["valid"] and (direct["cwdMatch"] or resumed):
                         add_cand(direct["cand"])
                         hits[direct["cand"]["uid"]] = direct["cand"]
                     else:
@@ -1527,7 +1524,7 @@ def resolve_by_pid(pid):
                         hits[hit["uid"]] = hit
                 if kind == "codex" and base.endswith(".lock") and os.path.dirname(t_real) == codex_locks:
                     lock_id = base[:-5]
-                    if probe_token_files(lock_id):
+                    if probe_token_files(lock_id, lock_id == argv_hint):
                         conflict = True
                     hit, collided = find_unique_cand(lock_id, allow_stem=False)
                     if collided or not hit:
@@ -1543,7 +1540,9 @@ def resolve_by_pid(pid):
 def resolve_by_argv(hint):
     if not hint:
         return (None, False)
-    foreign = probe_token_files(hint)
+    # An explicit resume or restore selector may reopen a session created in
+    # another working directory.
+    foreign = probe_token_files(hint, True)
     hit, collided = find_unique_cand(hint, allow_stem=True)
     if foreign or collided:
         return (None, True)
@@ -2140,13 +2139,13 @@ if (kind === "agy") {
   }
 }
 
-function probeTokenFiles(tok) {
+function probeTokenFiles(tok, permitForeign = false) {
   let foreign = false;
   if (!tok || !SAFE_ID_RE.test(tok)) return false;
   if (kind === "agy" && UUID_RE.test(tok)) {
     const info = lookupAgyCid(tok);
     if (info.valid) {
-      if (info.cwdMatch) addCand(info.cand);
+      if (info.cwdMatch || permitForeign) addCand(info.cand);
       else foreign = true;
     }
   } else if (kind === "claude" && fs.existsSync(claudeRoot)) {
@@ -2158,7 +2157,7 @@ function probeTokenFiles(tok) {
       if (!fs.existsSync(candidatePath)) continue;
       const info = inspectClaudeFile(candidatePath);
       if (info.valid) {
-        if (info.cwdMatch) addCand(info.cand);
+        if (info.cwdMatch || permitForeign) addCand(info.cand);
         else foreign = true;
       }
     }
@@ -2168,7 +2167,7 @@ function probeTokenFiles(tok) {
       if (base === tok || base.includes(tok)) {
         const info = inspectCodexFile(c.full, c.mtime);
         if (info.valid && (info.cand.id === tok || info.cand.stem === tok)) {
-          if (info.cwdMatch) addCand(info.cand);
+          if (info.cwdMatch || permitForeign) addCand(info.cand);
           else foreign = true;
         }
       }
@@ -2179,7 +2178,7 @@ function probeTokenFiles(tok) {
       if (base === tok || base.includes(tok)) {
         const info = inspectPiFile(c.full, c.mtime);
         if (info.valid && (info.cand.id === tok || info.cand.stem === tok)) {
-          if (info.cwdMatch) addCand(info.cand);
+          if (info.cwdMatch || permitForeign) addCand(info.cand);
           else foreign = true;
         }
       }
@@ -2271,7 +2270,8 @@ function resolveByPid(pid) {
         try { tReal = fs.realpathSync(path.join(fdDir, n)); } catch { continue; }
         const direct = inspectDirectFd(tReal);
         if (direct !== null) {
-          if (direct.valid && direct.cwdMatch) {
+          const resumed = kind === "codex" && direct.valid && direct.cand.id === argvHint;
+          if (direct.valid && (direct.cwdMatch || resumed)) {
             addCand(direct.cand);
             hits.set(direct.cand.uid, direct.cand);
           } else {
@@ -2290,7 +2290,7 @@ function resolveByPid(pid) {
         }
         if (kind === "codex" && codexLocks && base.endsWith(".lock") && path.dirname(tReal) === codexLocks) {
           const lockId = base.slice(0, -5);
-          if (probeTokenFiles(lockId)) conflict = true;
+          if (probeTokenFiles(lockId, lockId === argvHint)) conflict = true;
           const res = findUniqueCand(lockId, false);
           if (res.collided || !res.hit) conflict = true;
           else hits.set(res.hit.uid, res.hit);
@@ -2305,7 +2305,9 @@ function resolveByPid(pid) {
 
 function resolveByArgv(hint) {
   if (!hint) return { hit: null, collided: false };
-  const foreign = probeTokenFiles(hint);
+  // An explicit resume or restore selector may reopen a session created in
+  // another working directory.
+  const foreign = probeTokenFiles(hint, true);
   const res = findUniqueCand(hint, true);
   if (foreign || res.collided) return { hit: null, collided: true };
   return res;
@@ -2402,113 +2404,6 @@ process.stdout.write(JSON.stringify({
   candidates: summary,
 }));
 `;
-
-export function splitMarkdown(md, truncatedNotice = "", preTruncated = false) {
-  let cleaned = sanitizeText(md);
-  const wasTruncated = Boolean(preTruncated) || cleaned.length > MAX_TURN_CHARS;
-  if (cleaned.length > MAX_TURN_CHARS) {
-    cleaned = cleaned.slice(0, MAX_TURN_CHARS);
-  }
-  const lines = cleaned.split("\n");
-  const segments = [];
-  let prose = [];
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-  let fenceLang = "";
-  let codeLines = [];
-  let codeIndex = 0;
-
-  const flushProse = () => {
-    const txt = prose.join("\n").trim();
-    if (txt) segments.push({ kind: "md", text: txt });
-    prose = [];
-  };
-
-  for (const line of lines) {
-    if (segments.length >= MAX_SEGMENTS) {
-      prose.push(line);
-      continue;
-    }
-    if (!inFence) {
-      const m = /^(\s*)(`{3,}|~{3,})\s*([^\s`~]*).*$/.exec(line);
-      if (m) {
-        flushProse();
-        inFence = true;
-        fenceChar = m[2][0] === "~" ? "~" : "`";
-        fenceLen = m[2].length;
-        fenceLang = (m[3] || "text").replace(/[^a-zA-Z0-9_+#.-]/g, "") || "text";
-        codeLines = [];
-        continue;
-      }
-      prose.push(line);
-    } else {
-      const trimmed = line.trim();
-      if (
-        trimmed.length >= fenceLen &&
-        trimmed[0] === fenceChar &&
-        trimmed === fenceChar.repeat(trimmed.length)
-      ) {
-        codeIndex += 1;
-        segments.push({
-          kind: "code",
-          index: codeIndex,
-          lang: fenceLang,
-          code: codeLines.join("\n"),
-        });
-        inFence = false;
-        codeLines = [];
-      } else {
-        codeLines.push(line);
-      }
-    }
-  }
-  if (inFence) {
-    codeIndex += 1;
-    segments.push({
-      kind: "code",
-      index: codeIndex,
-      lang: fenceLang,
-      code: codeLines.join("\n"),
-      rawTruncated: wasTruncated,
-    });
-  } else {
-    flushProse();
-  }
-  if (wasTruncated && truncatedNotice && truncatedNotice.trim()) {
-    segments.push({ kind: "md", text: truncatedNotice.trim() });
-  }
-  return segments;
-}
-
-export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
-  const cleanCode = sanitizeText(rawCode).replace(/\s+$/, "");
-  const allLines = cleanCode ? cleanCode.split("\n") : [];
-  const totalLines = allLines.length;
-  const capLines = Math.max(0, Math.min(MAX_CODE_CARD_LINES, Math.trunc(Number(lineLimit) || 0)));
-
-  let lineCharClipped = false;
-  const shownLines = allLines.slice(0, capLines).map((line) => {
-    if (line.length > MAX_CODE_LINE_CHARS) {
-      lineCharClipped = true;
-      return line.slice(0, MAX_CODE_LINE_CHARS);
-    }
-    return line;
-  });
-  const shownCode = shownLines.join("\n");
-  const isFolded = totalLines > 0 && shownLines.length === 0;
-  const isCardTruncated = isFolded || totalLines > shownLines.length || lineCharClipped || Boolean(rawTruncated);
-  return {
-    cleanCode,
-    totalLines,
-    shownLines,
-    shownCode,
-    usedLines: shownLines.length,
-    lineCharClipped,
-    isFolded,
-    isCardTruncated,
-  };
-}
 
 const JS_RUNTIME_NAMES = new Set(["node", "nodejs", "bun", "deno"]);
 const NODE_VALUE_FLAGS = new Set([
@@ -2891,7 +2786,7 @@ export function resolveConfirmedAgentPid(info, expectedAgentKind = "") {
 
 export function canApplyWatchResult(st) {
   if (st.closed || st.loading) return false;
-  if (st.mode !== "auto" && st.mode !== "codes") return false;
+  if (st.mode !== "markdown") return false;
   if (st.reqSeqAtStart !== st.currentReqSeq) return false;
   if (!st.watchedPaneId || st.watchedPaneId !== st.activePaneIdentity) return false;
   if (st.currentResolvedPaneId !== st.watchedPaneId) return false;
@@ -2924,10 +2819,41 @@ export function cleanTerminalText(raw) {
   return cleaned.join("\n").trim();
 }
 
+export function normalizeMarkdownForView(raw) {
+  let text = sanitizeText(raw);
+  text = text.replace(/(^|\n)\s*(?:```|~~~)mermaid\s*\n([\s\S]*?)\n\s*(?:```|~~~)(?=\n|$)/gim, "$1$2");
+  return text;
+}
+
+export function splitMarkdownForView(raw) {
+  const text = normalizeMarkdownForView(raw).slice(0, MAX_TURN_CHARS);
+  const segments = [];
+  let lines = [];
+  let inFence = false;
+
+  const flush = () => {
+    const part = lines.join("\n").trim();
+    if (part) segments.push(part);
+    lines = [];
+  };
+
+  for (const line of text.split("\n")) {
+    const fence = /^\s*(`{3,}|~{3,})/.test(line);
+    if (fence) inFence = !inFence;
+    if (!inFence && !line.trim()) {
+      flush();
+    } else {
+      lines.push(line);
+    }
+  }
+  flush();
+  return segments;
+}
+
 export default class FolioReader extends View {
   init(_props, cx) {
     this.lang = detectDefaultLang();
-    this.mode = "auto"; // "auto" | "markdown" | "codes" | "clipboard" | "terminal"
+    this.mode = "markdown"; // "markdown" | "clipboard" | "terminal"
     this.turns = [];
     this.turnIdx = 0;
     this.sourceLabel = I18N[this.lang].detecting;
@@ -3134,7 +3060,7 @@ export default class FolioReader extends View {
             this.procWatchInFlight = true;
             cxNext.spawn(async (cxAsync) => {
               try {
-                const pInfo = await this.inspectTerminalProcess(watchedTerminal, watchedKind);
+                const pInfo = await this.inspectTerminalProcess(watchedTerminal, watchedKind, target.machine);
                 if (window()?.visible === false) return;
                 const nowTarget = this.resolveTarget();
                 const currentResolvedPaneId = `${nowTarget.machine ?? "local"}|${nowTarget.terminal ?? ""}|${nowTarget.agentKind}|${normPathKey(nowTarget.cwd)}`;
@@ -3184,7 +3110,7 @@ export default class FolioReader extends View {
     return `${target.machine ?? "local"}|${target.terminal ?? ""}|ag:${procInfo.agentPid}|fg:${procInfo.fgPid}:${procInfo.fgName}|root:${procInfo.rootPid}|c:${procInfo.termCreatedMs}|h:${procInfo.argvHint}|d:${effCwd}`;
   }
 
-  async inspectTerminalProcess(terminalAddr, expectedAgentKind = "") {
+  async inspectTerminalProcess(terminalAddr, expectedAgentKind = "", machine = null) {
     if (!terminalAddr) {
       return { agentPid: 0, fgPid: 0, rootPid: 0, fgName: "", termCreatedMs: 0, argvHint: "", fgCwd: "" };
     }
@@ -3192,15 +3118,43 @@ export default class FolioReader extends View {
       const r = await hc(["get", "--json", terminalAddr]);
       if (r?.code === 0 && r.stdout) {
         const info = JSON.parse(r.stdout);
+        const rootPid = Number(info?.pid || 0);
+        if (expectedAgentKind === "codex" && !info.foreground &&
+            Number.isSafeInteger(rootPid) && rootPid > 0 && info.cwd?.startsWith("/")) {
+          try {
+            const opts = machine ? { on: machine, timeout: 2500 } : { timeout: 2500 };
+            const group = await exec("ps", ["-o", "tpgid=", "-p", String(rootPid)], opts);
+            const foregroundPid = Number(String(group?.stdout || "").trim());
+            if (group?.code === 0 && Number.isSafeInteger(foregroundPid) && foregroundPid > 0) {
+              const [nameResult, argvResult] = await Promise.all([
+                exec("ps", ["-o", "comm=", "-p", String(foregroundPid)], opts),
+                exec("ps", ["-o", "args=", "-p", String(foregroundPid)], opts),
+              ]);
+              const fgName = String(nameResult?.stdout || "").trim();
+              const fgArgv = String(argvResult?.stdout || "").trim().split(/\s+/).filter(Boolean);
+              if (fgName === "codex" && fgArgv.length > 0) {
+                info.foreground = {
+                  pid: foregroundPid,
+                  name: fgName,
+                  argv: fgArgv,
+                  cwd: String(info.cwd || ""),
+                };
+              }
+            }
+          } catch {
+            // The existing workspace picker still works without Linux procfs.
+          }
+        }
         const agentPid = resolveConfirmedAgentPid(info, expectedAgentKind);
         const fgPid = Number(info?.foreground?.pid || 0);
-        const rootPid = Number(info?.pid || 0);
         const fgName = String(info?.foreground?.name || "");
         const termCreatedMs = Number(info?.created_ms || 0);
-        const fgArgv = agentPid > 0 && Array.isArray(info?.foreground?.argv)
-          ? info.foreground.argv
-          : [];
-        const argvHint = agentPid > 0 ? extractArgvSessionHint(fgArgv, fgName) : "";
+        // Keep parsing the foreground argv when the host cannot expose a usable
+        // PID.  WSL and resumed TUI processes can still provide an explicit
+        // `codex resume <id>` or `omp --restore <file>` selector in argv.
+        const fgArgv = Array.isArray(info?.foreground?.argv) ? info.foreground.argv : [];
+        const matchesAgent = detectForegroundAgentKind(fgName, fgArgv) === expectedAgentKind;
+        const argvHint = matchesAgent ? extractArgvSessionHint(fgArgv, fgName) : "";
         const fgCwd = String(info?.foreground?.cwd || info?.cwd || "");
         return {
           agentPid,
@@ -3368,7 +3322,7 @@ export default class FolioReader extends View {
           this.sourceLabel = `${target.machine ?? L2.localWin} · ${target.terminal} ${L2.termClean}`;
           this.error = clamped.text ? null : L2.empty;
         } else {
-          const procInfo = await this.inspectTerminalProcess(target.terminal, target.agentKind);
+          const procInfo = await this.inspectTerminalProcess(target.terminal, target.agentKind, target.machine);
           if (this.closed || myReq !== this.reqSeq) return;
           const procSig = this.buildProcSig(target, procInfo);
           if (this.activeProcSig && this.activeProcSig !== procSig) {
@@ -3450,7 +3404,7 @@ export default class FolioReader extends View {
             this.sessionUid = "";
             this.boundBy = "";
             this.pickingSession = false;
-            this.error = L2.noCwdMatch(target.agentKind);
+            this.error = procInfo.agentPid > 0 || procInfo.argvHint ? L2.noCwdMatch(target.agentKind) : L2.noActiveAgent(target.agentKind);
           }
         }
       } catch (e) {
@@ -3488,19 +3442,6 @@ export default class FolioReader extends View {
     this.turns = [];
     this.turnIdx = 0;
     this.refresh(cx, true);
-  }
-
-  copyText(cx, key, text) {
-    const clean = sanitizeText(text).replace(/\s+$/, "");
-    cx.write_to_clipboard(clean);
-    this.copiedKey = key;
-    cx.notify();
-    cx.timer.after(1800, (cx2) => {
-      if (!this.closed && this.copiedKey === key) {
-        this.copiedKey = null;
-        cx2.notify();
-      }
-    });
   }
 
   pill(t, id, label, active, onClick) {
@@ -3607,191 +3548,6 @@ export default class FolioReader extends View {
   // - Never creates more than `lineLimit` GPUI elements or renders >4,000 chars per line
   // - Primary Copy button ALWAYS copies the exact displayed string (`shownCode`)
   // - If truncated by UI safety caps, shows an explicit warning banner and a separate `Copy all` button
-  renderCodeCard(t, seg, turnKey, monoFont, lineLimit) {
-    const L = this.L();
-    const keyMain = `${turnKey}-code-${seg.index}`;
-    const keyFull = `${turnKey}-full-${seg.index}`;
-    const keyOneLine = `${turnKey}-oneline-${seg.index}`;
-    const copied = this.copiedKey === keyMain;
-    const copiedFull = this.copiedKey === keyFull;
-    const copiedOne = this.copiedKey === keyOneLine;
-
-    const plan = planCodeCardPreview(seg.code, lineLimit, Boolean(seg.rawTruncated));
-    const {
-      cleanCode,
-      totalLines,
-      shownLines,
-      shownCode,
-      usedLines,
-      lineCharClipped,
-      isFolded,
-      isCardTruncated,
-    } = plan;
-
-    const hasContinuation = !isCardTruncated && /\\\s*\n|`\s*\n/.test(shownCode);
-    const doneTint = withAlpha(t.done, "28", t.selected);
-
-    return {
-      usedLines,
-      shownCode,
-      element: v_flex()
-        .id(`card-${keyMain}`)
-        .w_full()
-        .rounded(8)
-        .border(1)
-        .border_color(copied || copiedFull ? t.done : t.border)
-        .bg(t.background)
-        .overflow_hidden()
-        .child(
-          h_flex()
-            .h(32)
-            .px(10)
-            .items_center()
-            .justify_between()
-            .bg(t.surface ?? t.chrome)
-            .border_b(1)
-            .border_color(t.border)
-            .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(
-                  div()
-                    .px(5)
-                    .py(1)
-                    .rounded(4)
-                    .bg(t.hover)
-                    .text_size(11)
-                    .text_color(t.accent)
-                    .font_semibold()
-                    .child(`#${seg.index}`)
-                )
-                .child(
-                  div()
-                    .text_size(11.5)
-                    .font_semibold()
-                    .text_color(t.muted)
-                    .child((seg.lang || "code").toUpperCase())
-                )
-                .child(div().text_size(11).text_color(t.dim).child(L.lines(totalLines)))
-            )
-            .child(
-              h_flex()
-                .gap(6)
-                .items_center()
-                .when(hasContinuation, (el) =>
-                  el.child(
-                    h_flex()
-                      .id(`btn-one-${keyMain}`)
-                      .h(23)
-                      .px(8)
-                      .rounded(5)
-                      .items_center()
-                      .cursor_pointer()
-                      .text_size(11.5)
-                      .bg(copiedOne ? doneTint : t.hover)
-                      .text_color(copiedOne ? t.done : t.muted)
-                      .hover((s) => s.bg(t.selected).text_color(t.foreground))
-                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                      .on_click((_e, cx) => {
-                        const one = shownCode.replace(/\s*[\\`]\s*\n\s*/g, " ").trim();
-                        this.copyText(cx, keyOneLine, one);
-                      })
-                      .child(copiedOne ? L.copiedOne : L.copyOne)
-                  )
-                )
-                .when(isCardTruncated && shownCode !== cleanCode, (el) =>
-                  el.child(
-                    h_flex()
-                      .id(`btn-full-${keyMain}`)
-                      .h(23)
-                      .px(8)
-                      .rounded(5)
-                      .items_center()
-                      .cursor_pointer()
-                      .text_size(11.5)
-                      .bg(copiedFull ? doneTint : t.hover)
-                      .text_color(copiedFull ? t.done : t.muted)
-                      .hover((s) => s.bg(t.selected).text_color(t.foreground))
-                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                      .on_click((_e, cx) => this.copyText(cx, keyFull, cleanCode))
-                      .child(copiedFull ? L.copiedFull : L.copyFull(totalLines))
-                  )
-                )
-                .when(!isFolded, (el) =>
-                  el.child(
-                    h_flex()
-                      .id(`btn-copy-${keyMain}`)
-                      .h(23)
-                      .px(10)
-                      .rounded(5)
-                      .items_center()
-                      .cursor_pointer()
-                      .text_size(12)
-                      .font_medium()
-                      .bg(copied ? doneTint : t.hover)
-                      .border(1)
-                      .border_color(copied ? t.done : t.border)
-                      .text_color(copied ? t.done : t.foreground)
-                      .hover((s) => s.bg(t.selected))
-                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                      .on_click((_e, cx) => this.copyText(cx, keyMain, shownCode))
-                      .child(
-                        isCardTruncated
-                          ? copied
-                            ? L.copiedShown
-                            : L.copyShown
-                          : copied
-                          ? L.copied
-                          : L.copy
-                      )
-                  )
-                )
-            )
-        )
-        .when(!isFolded, (el) =>
-          el.child(
-            v_flex()
-              .id(`code-body-${keyMain}`)
-              .w_full()
-              .overflow_x_scrollbar()
-              .px(14)
-              .py(10)
-              .gap(2)
-              .font_family(monoFont)
-              .text_size(12.8)
-              .text_color(t.foreground)
-              .children(
-                shownLines.map((line) =>
-                  div()
-                    .whitespace_nowrap()
-                    .child(line.length > 0 ? line.replace(/\t/g, "    ") : " ")
-                )
-              )
-          )
-        )
-        .when(isCardTruncated, (el) =>
-          el.child(
-            div()
-              .px(12)
-              .py(6)
-              .bg(t.surface ?? t.chrome)
-              .border_t(isFolded ? 0 : 1)
-              .border_color(t.border)
-              .text_size(11)
-              .text_color(t.muted)
-              .child(
-                isFolded
-                  ? L.cardFoldedBanner(totalLines)
-                  : seg.rawTruncated && totalLines <= shownLines.length && !lineCharClipped
-                  ? L.rawTruncBanner
-                  : L.cardTruncBanner(shownLines.length, totalLines)
-              )
-          )
-        ),
-    };
-  }
-
   render(cx) {
     const t = theme();
     const L = this.L();
@@ -3839,54 +3595,28 @@ export default class FolioReader extends View {
     }
 
     const current = this.turns[this.turnIdx] ?? null;
+    const turnKey = `t${this.turnIdx}-r${this.rev}`;
     const turnWasTruncated =
       Boolean(current?.rawTruncated) ||
       Boolean(current && sanitizeText(current.text).length > MAX_TURN_CHARS);
-    const segments = current
-      ? current.rawCodeOnly
-        ? [{ kind: "code", index: 1, lang: "bash", code: current.text, rawTruncated: turnWasTruncated }]
-        : splitMarkdown(current.text, L.truncatedNotice, turnWasTruncated)
-      : [];
-    const codeSegments = segments.filter((s) => s.kind === "code");
-    const visibleSegments = this.mode === "codes" ? codeSegments : segments;
-    const turnKey = `t${this.turnIdx}-r${this.rev}`;
-
-    // Strict 800-line total budget across all rendered code cards (never exceeds MAX_TOTAL_CODE_LINES)
-    let remainingLines = MAX_TOTAL_CODE_LINES;
-    const hotkeyShownCodes = new Map();
-    const renderedSegmentNodes =
-      this.mode === "markdown" && current
-        ? [
+    const renderedSegmentNodes = current
+      ? splitMarkdownForView(current.text)
+          .map((part, index) =>
             div()
-              .id(`markdown-${turnKey}`)
+              .id(`markdown-${turnKey}-${index}`)
+              .w_full()
               .px(2)
               .child(
                 TextView.markdown(
-                  `tv-full-md-${this.rev}-${turnKey}`,
-                  sanitizeText(current.text).slice(0, MAX_TURN_CHARS)
+                  `tv-md-${this.sessionUid || "session"}-${this.turnIdx}-${this.rev}-${index}`,
+                  part
                 )
                   .selectable(true)
                   .raw_html(false)
-              ),
-          ]
-        : visibleSegments.map((seg, idx) => {
-      if (seg.kind === "code") {
-        const built = this.renderCodeCard(t, seg, turnKey, monoFont, remainingLines);
-        remainingLines = Math.max(0, remainingLines - built.usedLines);
-        if (built.usedLines > 0) {
-          hotkeyShownCodes.set(seg.index, built.shownCode);
-        }
-        return built.element;
-      }
-      return div()
-        .id(`prose-${turnKey}-${idx}`)
-        .px(2)
-        .child(
-          TextView.markdown(`tv-md-${this.rev}-${turnKey}-${idx}`, seg.text)
-            .selectable(true)
-            .raw_html(false)
-        );
-        });
+                  .text_color("#ffffff")
+              )
+          )
+      : [];
 
     const canSwitchSession =
       this.mode !== "clipboard" &&
@@ -3903,13 +3633,7 @@ export default class FolioReader extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx2) => {
         if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.platform) {
-          if (/^[1-9]$/.test(e.key)) {
-            const targetSeg = codeSegments[Number(e.key) - 1];
-            if (targetSeg && hotkeyShownCodes.has(targetSeg.index)) {
-              this.copyText(cx2, `${turnKey}-code-${targetSeg.index}`, hotkeyShownCodes.get(targetSeg.index));
-              return;
-            }
-          }
+
           if (e.key === "r") {
             this.refresh(cx2, true);
             return;
@@ -3974,22 +3698,9 @@ export default class FolioReader extends View {
               .gap(4)
               .items_center()
               .child(
-                this.pill(t, "mode-auto", L.full, this.mode === "auto", (_e, cx2) => {
-                  this.mode = "auto";
-                  this.refresh(cx2, true);
-                })
-              )
-              .child(
                 this.pill(t, "mode-markdown", L.markdown, this.mode === "markdown", (_e, cx2) => {
                   this.mode = "markdown";
                   this.refresh(cx2, true);
-                })
-              )
-              .child(
-                this.pill(t, "mode-codes", L.codes(codeSegments.length), this.mode === "codes", (_e, cx2) => {
-                  this.mode = "codes";
-                  if (!this.turns.length && !this.pickingSession) this.refresh(cx2, true);
-                  else cx2.notify();
                 })
               )
               .child(
@@ -4100,7 +3811,7 @@ export default class FolioReader extends View {
                 .p(12)
                 .text_size(12.5)
                 .text_color(t.dim)
-                .child(this.mode === "codes" ? L.noCodeInTurn : L.empty)
+                .child(L.empty)
             )
           )
           .children(renderedSegmentNodes)
@@ -4118,7 +3829,7 @@ export default class FolioReader extends View {
           .text_size(11)
           .text_color(t.dim)
           .child(L.hint)
-          .child(current ? L.blocksCount(codeSegments.length) : "")
+          .child(current ? L.markdown : "")
       );
   }
 }

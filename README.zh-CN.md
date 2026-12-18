@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-**专为 [Herdr](https://herdr.dev) 桌面端打造的 Obsidian 风格 Markdown 阅读与代码块一键复制插件。**
+**专为 [Herdr](https://herdr.dev) 桌面端打造的 Obsidian 风格 Markdown 阅读插件。**
 
 ### 快捷键悬浮弹窗模式（``Alt + ` `` / `Ctrl + Shift + Y`）
 ![Folio 在 Herdr 中的悬浮弹窗效果](preview.png)
@@ -17,10 +17,8 @@
 **herdr-folio** 是一个纯原生单文件 GPUI JS 插件（**零外部依赖、零后台常驻服务、零端口占用，原生通吃 Windows、macOS、Linux、WSL2 以及所有远端 SSH 机器空间**）：
 
 - **100% 无损原始 Markdown**：自动识别当前焦点所在的本机或远端 SSH / WSL2 空间，直接提取 **`agy`（Antigravity CLI）、`Claude Code`、`Codex`、`Pi`、`oh-my-pi`** 最近 10 条未经终端折行的原始回复。
-- **Obsidian 式独立代码卡片**：每一段代码块都有独立顶栏、语言标签、行数统计和右上角 **`复制代码`** 按钮（同时支持键盘按数字键 **`1`–`9`** 秒拷）；遇到带 `\` 或 `` ` `` 续行符的多行命令，还会自动提供 **`复制为单行`** 按钮！
-- **完整 Markdown 阅读模式**：切换到 Markdown 视图后，标题、列表、引用、链接、强调、表格和围栏代码会作为一篇可选择的 Obsidian 风格文档统一渲染。
+- **完整 Markdown 阅读模式**：浮窗直接把整条回复作为一篇可选择的 Obsidian 风格文档渲染，支持标题、列表、引用、链接、强调、表格和围栏代码。
 - **弹窗 / 右侧双栏分屏随心切**：按 **``Alt + ` ``**（`Esc` 下方波浪键）或 **`Ctrl + Shift + Y`** 随时呼出悬浮阅读窗；点右上角 **`◫ 右侧分屏`** 即可像双栏 Obsidian / WebUI 一样固定在终端右侧自动同步最新回复。
-- **双兜底模式 + 中英一键切换**：内置 **仅代码块** 过滤、**剪贴板拆解**（配合 `/copy` 拆代码块）、**终端屏幕边框清洗**，顶栏支持 **中文 / EN** 一键切换。
 
 ---
 
@@ -52,6 +50,17 @@ sh ./herdr-folio/install.sh
 
 装完 1 秒内 Herdr 自动热加载生效，无需重启。
 
+### 更新插件
+
+在之前克隆的仓库目录里执行下面的命令，拉取新版本并重新安装。
+
+```powershell
+git pull --ff-only
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+macOS、Linux 或 WSL 环境执行 `git pull --ff-only`，然后运行 `sh ./install.sh`。
+
 ---
 
 ## 快捷键与自定义修改指南
@@ -59,7 +68,6 @@ sh ./herdr-folio/install.sh
 | 默认快捷键 | 作用范围 | 功能 |
 |---|---|---|
 | ``Alt + ` `` 或 `Ctrl + Shift + Y` | 全局 | 打开 / 关闭 Folio 阅读弹窗 |
-| `1` – `9` | Folio 面板内 | 一键复制第 `#1` – `#9` 个代码块 |
 | `[` / `]` | Folio 面板内 | 切换上一条 / 下一条历史回复 |
 | `r` | Folio 面板内 | 手动刷新 |
 | `Esc` | 弹窗模式 | 关闭弹窗 |
