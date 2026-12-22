@@ -18,6 +18,7 @@ Terminal coding agents (`agy`, `claude`, `codex`, `pi`, `omp`) draw code blocks 
 
 - **Lossless raw Markdown**: Reads the last 10 raw unwrapped assistant replies directly from **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, **Pi**, and **oh-my-pi**—locally or across remote SSH / WSL spaces.
 - **Full Markdown reader**: The popup opens the complete assistant reply as one selectable Obsidian-style document with headings, lists, quotes, links, emphasis, tables, and fenced code.
+- **One-click code copy**: Fenced code blocks keep their language label and get a `Copy` button while remaining inside the Markdown document.
 - **Popup or Dual-Pane WebUI feel**: Press ``Alt + ` `` (or `Ctrl + Shift + Y`) for an instant overlay, or click **`◫ Split Right`** to dock Folio beside your terminal like an Obsidian split pane.
 - **Universal fallbacks**: Includes **Clipboard** mode (splits `/copy` Markdown into individual copyable code cards) and **Terminal** mode (strips TUI borders `│`/`┃` from any terminal screen).
 - **Bilingual UI**: Built-in **EN / 中文** one-click switch.

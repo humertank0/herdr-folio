@@ -2830,23 +2830,43 @@ export function splitMarkdownForView(raw) {
   const segments = [];
   let lines = [];
   let inFence = false;
+  let fenceChar = "";
+  let code = [];
 
   const flush = () => {
     const part = lines.join("\n").trim();
-    if (part) segments.push(part);
+    if (part) segments.push({ kind: "markdown", text: part });
     lines = [];
   };
 
   for (const line of text.split("\n")) {
-    const fence = /^\s*(`{3,}|~{3,})/.test(line);
-    if (fence) inFence = !inFence;
-    if (!inFence && !line.trim()) {
+    const match = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/.exec(line);
+    if (match && !inFence) {
+      flush();
+      inFence = true;
+      fenceChar = match[1][0];
+      code = [];
+      continue;
+    }
+    if (inFence && match && match[1][0] === fenceChar) {
+      segments.push({ kind: "code", lang: match[2] || "text", text: code.join("\n") });
+      inFence = false;
+      code = [];
+      continue;
+    }
+    if (inFence) {
+      code.push(line);
+    } else if (!line.trim()) {
       flush();
     } else {
       lines.push(line);
     }
   }
-  flush();
+  if (inFence) {
+    segments.push({ kind: "code", lang: "text", text: code.join("\n") });
+  } else {
+    flush();
+  }
   return segments;
 }
 
@@ -3444,6 +3464,18 @@ export default class FolioReader extends View {
     this.refresh(cx, true);
   }
 
+  copyText(cx, key, text) {
+    cx.write_to_clipboard(sanitizeText(text).replace(/\s+$/, ""));
+    this.copiedKey = key;
+    cx.notify();
+    cx.timer.after(1500, (cx2) => {
+      if (!this.closed && this.copiedKey === key) {
+        this.copiedKey = null;
+        cx2.notify();
+      }
+    });
+  }
+
   pill(t, id, label, active, onClick) {
     return h_flex()
       .id(id)
@@ -3602,19 +3634,57 @@ export default class FolioReader extends View {
     const renderedSegmentNodes = current
       ? splitMarkdownForView(current.text)
           .map((part, index) =>
-            div()
-              .id(`markdown-${turnKey}-${index}`)
-              .w_full()
-              .px(2)
-              .child(
-                TextView.markdown(
-                  `tv-md-${this.sessionUid || "session"}-${this.turnIdx}-${this.rev}-${index}`,
-                  part
-                )
-                  .selectable(true)
-                  .raw_html(false)
-                  .text_color("#ffffff")
-              )
+            part.kind === "code"
+              ? v_flex()
+                  .id(`code-${turnKey}-${index}`)
+                  .w_full()
+                  .rounded(8)
+                  .border(1)
+                  .border_color(t.border)
+                  .bg(t.background)
+                  .overflow_hidden()
+                  .child(
+                    h_flex()
+                      .h(30)
+                      .px(10)
+                      .items_center()
+                      .justify_between()
+                      .bg(t.surface ?? t.chrome)
+                      .border_b(1)
+                      .border_color(t.border)
+                      .child(div().text_size(11).text_color(t.muted).child(part.lang.toUpperCase()))
+                      .child(
+                        this.pill(
+                          t,
+                          `copy-${turnKey}-${index}`,
+                          this.copiedKey === `copy-${turnKey}-${index}` ? "✓ Copied" : "Copy",
+                          this.copiedKey === `copy-${turnKey}-${index}`,
+                          (_e, cx2) => this.copyText(cx2, `copy-${turnKey}-${index}`, part.text)
+                        )
+                      )
+                  )
+                  .child(
+                    TextView.markdown(
+                      `tv-code-${this.sessionUid || "session"}-${this.turnIdx}-${this.rev}-${index}`,
+                      `\`\`\`${part.lang}\n${part.text}\n\`\`\``
+                    )
+                      .selectable(true)
+                      .raw_html(false)
+                      .text_color("#ffffff")
+                  )
+              : div()
+                  .id(`markdown-${turnKey}-${index}`)
+                  .w_full()
+                  .px(2)
+                  .child(
+                    TextView.markdown(
+                      `tv-md-${this.sessionUid || "session"}-${this.turnIdx}-${this.rev}-${index}`,
+                      part.text
+                    )
+                      .selectable(true)
+                      .raw_html(false)
+                      .text_color("#ffffff")
+                  )
           )
       : [];
 
