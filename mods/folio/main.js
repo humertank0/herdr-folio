@@ -18,6 +18,9 @@ import {
   window,
 } from "herdr";
 
+export const FOLIO_VERSION = "0.2.0";
+export const FOLIO_REPO_URL = "https://github.com/humertank0/herdr-folio";
+
 export const MAX_TURN_CHARS = 80000;
 export const MAX_SEGMENTS = 60;
 export const MAX_CODE_CARD_LINES = 400;
@@ -753,6 +756,11 @@ const I18N = {
     empty: "Nothing to show yet.",
     hint: "Click Copy or press 1-9 for code · [ / ] switches turns · r refreshes",
     langBtn: "中文",
+    verChecking: "Checking…",
+    verLatest: (v) => `✓ Latest v${v}`,
+    verUpdate: (v) => `⬆ v${v} available (click to copy update)`,
+    verCopied: "✓ Copied update prompt for Agent",
+    verErr: "Update check failed",
   },
   zh: {
     title: "Folio",
@@ -793,6 +801,11 @@ const I18N = {
     empty: "暂无内容。",
     hint: "点击「复制代码」或按 1-9 秒拷 · [ / ] 切换历史回复 · r 刷新",
     langBtn: "EN",
+    verChecking: "检查中…",
+    verLatest: (v) => `✓ 已是最新 v${v}`,
+    verUpdate: (v) => `⬆ 发现 v${v}（点击复制更新指令）`,
+    verCopied: "✓ 已复制 Agent 更新指令",
+    verErr: "检查更新失败",
   },
 };
 
@@ -3007,10 +3020,86 @@ export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
   };
 }
 
+export function parseSemverTag(raw) {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim().replace(/\^\{\}$/, "");
+  if (!s) return null;
+  const tail = s.includes("/") ? s.slice(s.lastIndexOf("/") + 1) : s;
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(tail);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  const prerelease = m[4] || "";
+  return {
+    major,
+    minor,
+    patch,
+    prerelease,
+    version: `${major}.${minor}.${patch}${prerelease ? `-${prerelease}` : ""}`,
+  };
+}
+
+export function compareSemver(a, b) {
+  const pa = typeof a === "object" && a !== null ? a : parseSemverTag(String(a ?? ""));
+  const pb = typeof b === "object" && b !== null ? b : parseSemverTag(String(b ?? ""));
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  for (const k of ["major", "minor", "patch"]) {
+    if (pa[k] !== pb[k]) return pa[k] > pb[k] ? 1 : -1;
+  }
+  if (pa.prerelease === pb.prerelease) return 0;
+  if (!pa.prerelease) return 1;
+  if (!pb.prerelease) return -1;
+  const aParts = pa.prerelease.split(".");
+  const bParts = pb.prerelease.split(".");
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    const x = aParts[i];
+    const y = bParts[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xNum = /^\d+$/.test(x);
+    const yNum = /^\d+$/.test(y);
+    if (xNum && yNum) return Number(x) > Number(y) ? 1 : -1;
+    if (xNum !== yNum) return xNum ? -1 : 1;
+    return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+export function pickNewestVersion(candidates) {
+  if (!Array.isArray(candidates)) return "";
+  let best = null;
+  for (const raw of candidates) {
+    if (typeof raw !== "string" || raw.endsWith("^{}")) continue;
+    const parsed = parseSemverTag(raw);
+    if (parsed && (!best || compareSemver(parsed, best) > 0)) {
+      best = parsed;
+    }
+  }
+  return best ? best.version : "";
+}
+
+export function extractLatestTagFromLsRemote(stdout) {
+  const tags = [];
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const m = /\brefs\/tags\/([^\s]+)$/.exec(line.trim());
+    if (m && !m[1].endsWith("^{}")) {
+      tags.push(m[1]);
+    }
+  }
+  return pickNewestVersion(tags);
+}
+
 export default class FolioReader extends View {
   init(_props, cx) {
     this.lang = detectDefaultLang();
     this.mode = "markdown"; // "markdown" | "codes" | "terminal"
+    this.updateState = "idle"; // "idle" | "checking" | "latest" | "available" | "copied" | "error"
+    this.latestVersion = "";
     this.turns = [];
     this.turnIdx = 0;
     this.sourceLabel = I18N[this.lang].detecting;
@@ -3115,6 +3204,111 @@ export default class FolioReader extends View {
     } catch {}
     this.rev += 1;
     cx.notify();
+  }
+
+  async fetchRemoteLatestVersion() {
+    // 1. Anonymous read-only HTTPS git ls-remote (no login/token, no REST API rate limit, uses system Git proxy)
+    try {
+      const gitRes = await exec(
+        "git",
+        [
+          "-c",
+          "credential.interactive=never",
+          "-c",
+          "core.askPass=",
+          "-c",
+          "http.lowSpeedLimit=1000",
+          "-c",
+          "http.lowSpeedTime=6",
+          "ls-remote",
+          "--tags",
+          "--refs",
+          `${FOLIO_REPO_URL}.git`,
+        ],
+        { timeout: 7000 }
+      );
+      if (gitRes?.code === 0 && gitRes.stdout) {
+        const ver = extractLatestTagFromLsRemote(gitRes.stdout);
+        if (ver) return ver;
+      }
+    } catch {}
+
+    // 2. Fallback: GitHub public /releases/latest redirect (no login/token, does not consume REST API quota)
+    if (typeof fetch === "function") {
+      try {
+        const res = await fetch(`${FOLIO_REPO_URL}/releases/latest`, { method: "GET" });
+        const m = /\/releases\/tag\/([^/?#]+)$/.exec(String(res?.url || ""));
+        const parsed = m ? parseSemverTag(decodeURIComponent(m[1])) : null;
+        if (parsed) return parsed.version;
+      } catch {}
+
+      // 3. Fallback: GitHub public /tags endpoint for environments without git
+      try {
+        const res2 = await fetch("https://api.github.com/repos/humertank0/herdr-folio/tags?per_page=20", {
+          method: "GET",
+          headers: { Accept: "application/vnd.github+json" },
+        });
+        if (res2?.ok) {
+          const data = await res2.json();
+          if (Array.isArray(data)) {
+            const ver = pickNewestVersion(data.map((item) => item?.name));
+            if (ver) return ver;
+          }
+        }
+      } catch {}
+    }
+
+    return "";
+  }
+
+  onVersionClick(cx) {
+    if (this.updateState === "checking") return;
+    if (this.updateState === "available") {
+      cx.write_to_clipboard(
+        `Read ~/.config/herdr-app/AGENTS.md, then update this mod to the latest release: ${FOLIO_REPO_URL}`
+      );
+      this.updateState = "copied";
+      cx.notify();
+      cx.timer.after(2600, (cx2) => {
+        if (!this.closed && this.updateState === "copied") {
+          this.updateState = "available";
+          cx2.notify();
+        }
+      });
+      return;
+    }
+
+    this.updateState = "checking";
+    cx.notify();
+    cx.spawn(async (cx2) => {
+      const remoteVer = await this.fetchRemoteLatestVersion();
+      if (this.closed) return;
+      if (!remoteVer) {
+        this.updateState = "error";
+        cx2.notify();
+        cx2.timer.after(2800, (cx3) => {
+          if (!this.closed && this.updateState === "error") {
+            this.updateState = "idle";
+            cx3.notify();
+          }
+        });
+        return;
+      }
+      this.latestVersion = remoteVer;
+      if (compareSemver(remoteVer, FOLIO_VERSION) > 0) {
+        this.updateState = "available";
+        cx2.notify();
+      } else {
+        this.updateState = "latest";
+        cx2.notify();
+        cx2.timer.after(2800, (cx3) => {
+          if (!this.closed && this.updateState === "latest") {
+            this.updateState = "idle";
+            cx3.notify();
+          }
+        });
+      }
+    });
   }
 
   resolveTarget() {
@@ -4265,6 +4459,40 @@ export default class FolioReader extends View {
               .items_center()
               .when(Boolean(current && !current.rawCodeOnly), (el) =>
                 el.child(div().child(L.blocksCount(codeSegments.length)))
+              )
+              .child(
+                div()
+                  .id("btn-version")
+                  .px(6)
+                  .py(1)
+                  .rounded(4)
+                  .cursor_pointer()
+                  .when(this.updateState === "available", (el) =>
+                    el.bg(t.hover).text_color(t.accent).font_medium()
+                  )
+                  .when(this.updateState === "latest" || this.updateState === "copied", (el) =>
+                    el.text_color(t.done)
+                  )
+                  .when(this.updateState === "checking" || this.updateState === "error", (el) =>
+                    el.text_color(t.muted)
+                  )
+                  .when(this.updateState === "idle", (el) => el.text_color(t.dim))
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                  .on_click((_e, cx2) => this.onVersionClick(cx2))
+                  .child(
+                    this.updateState === "checking"
+                      ? L.verChecking
+                      : this.updateState === "latest"
+                      ? L.verLatest(FOLIO_VERSION)
+                      : this.updateState === "available"
+                      ? L.verUpdate(this.latestVersion)
+                      : this.updateState === "copied"
+                      ? L.verCopied
+                      : this.updateState === "error"
+                      ? L.verErr
+                      : `v${FOLIO_VERSION}`
+                  )
               )
               .child(
                 div()

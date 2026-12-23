@@ -15,7 +15,7 @@ Folio is an Obsidian-style Markdown and code-block reader for the Herdr desktop 
   - Prose paragraphs, headings, lists, blockquotes, and tables render continuously as selectable theme-aware Markdown blocks (`raw_html(false)`, `text_color(t.foreground)`), never fragmented on blank lines.
   - Each fenced code block (including CommonMark variable-length fences and list-indented fences with leading fence indentation stripped) renders inside a rounded 8px card (`background` fill, 1px `border`, turning `done` green on copy) with a 32px `surface` header strip (`#1`..`#N` accent shortcut badge, uppercase language name, line count on the left, and **Copy** / **Copy 1-line** on the right) and a **pure plain-text monospace code body** (`overflow_x_scrollbar()` + `whitespace_nowrap()`), guaranteeing 100% WYSIWYG parity between what is displayed and what **Copy** writes to the clipboard (immune to nested Markdown fences and `mermaid` renderer crashes).
   - When focused on a non-agent terminal or an unmatched folder, the error card offers an on-demand **Read & clean terminal screen** button (automatically exiting back to session mode when switching to a supported agent pane).
-- **Footer bar (26px, `chrome` background, 11px `dim` text):** Keyboard shortcut hint on the left; total code-block count and clickable **中文 / EN** language toggle on the right.
+- **Footer bar (26px, `chrome` background, 11px `dim` text):** Keyboard shortcut hint on the left; total code-block count, clickable version badge (`v0.2.0`, triggers an anonymous read-only update check on click), and clickable **中文 / EN** language toggle on the right.
 
 ## How it behaves
 
@@ -49,7 +49,7 @@ Folio is an Obsidian-style Markdown and code-block reader for the Herdr desktop 
 - Never pass raw terminal-reported `app` strings (`OSC 7501` values can start with `-`) directly to `node -e` or `python3 -c`: always map through `normalizeAgentKind()` to a fixed allowlist (`agy | claude | codex | pi | omp`) AND pass `--` before positional arguments so neither Node nor Python can interpret arguments as CLI flags.
 - Enforce exact workspace `cwd` + component-by-component symlink and Windows NTFS junction (`FILE_ATTRIBUTE_REPARSE_POINT`) checks inside both `NODE_EXTRACTOR` and `PY_EXTRACTOR`, prioritize exact session-ID matches while rejecting multi-match/multi-FD conflicts, key user pins to the OS kernel process-instance creation timestamp so recycled PIDs never reuse old pins, flag 80,000-char truncation across both plain-text and fenced-Markdown inputs, cap rendered GPUI code lines at `400` lines/card and `800` lines/page total, and lock ACLs onto empty temp files before writing `keys.json`.
 - Remote machines in Herdr can be Linux, macOS, WSL, or Windows: try `python3`, then `node`, then `python` so transcript extraction works regardless of which runtime is installed on that host.
-- Notice: Folio runs `node`, `python3`, or POSIX `sh` via `exec` (locally or on the focused space's remote machine) solely to inspect the foreground process group and read local agent session JSONL transcripts, and makes zero network requests.
+- Notice: Folio runs `node`, `python3`, or POSIX `sh` via `exec` (locally or on the focused space's remote machine) solely to inspect the foreground process group and read local agent session JSONL transcripts, making zero background network requests. Only when the user manually clicks the footer version badge does Folio perform an anonymous read-only tag check against `https://github.com/humertank0/herdr-folio`.
 
 ## Done when
 
