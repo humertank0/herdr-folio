@@ -98,12 +98,17 @@ g = data.setdefault("global", {})
 if not isinstance(g, dict):
     raise SystemExit(f"Expected 'global' in {p} to be a JSON object")
 
+changed = not existed
 for k, v in [("alt-`", "mod.open:folio"), ("ctrl-shift-y", "mod.open:folio"), ("cmd-shift-y", "mod.open:folio")]:
     if k not in g:
         g[k] = v
+        changed = True
         print(f"Bound {k} -> {v}")
     else:
         print(f"Kept existing binding for {k}: {g[k]}")
+
+if existed and not changed:
+    sys.exit(0)
 
 tmp = os.path.join(parent_dir, f".{os.path.basename(target_p)}.tmp.{os.getpid()}")
 try:
@@ -123,10 +128,16 @@ try:
         fp.flush()
         os.fsync(fp.fileno())
 
-    # Restore all extended attributes (including system.posix_acl_access after fchmod so ACL mask stays intact)
+    # Restore extended attributes (including system.posix_acl_access after fchmod so ACL mask stays intact);
+    # skip non-ACL kernel-managed attributes (e.g. SELinux security.*) if unprivileged user lacks permission
     if orig_xattrs:
         for attr, val in orig_xattrs.items():
-            os.setxattr(tmp, attr, val)
+            try:
+                os.setxattr(tmp, attr, val)
+            except OSError as exc:
+                if attr.startswith("security.") and exc.errno in (errno.EPERM, errno.EACCES, *UNSUPPORTED_XATTR_ERRNOS):
+                    continue
+                raise
 
     os.replace(tmp, target_p)
 finally:

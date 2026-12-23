@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-**专为 [Herdr](https://herdr.dev) 桌面端打造的 Obsidian 风格 Markdown 阅读插件。**
+**专为 [Herdr](https://herdr.dev) 桌面端打造的 Obsidian 风格 Markdown 阅读与代码块一键复制插件。**
 
 ### 快捷键悬浮弹窗模式（``Alt + ` `` / `Ctrl + Shift + Y`）
 ![Folio 在 Herdr 中的悬浮弹窗效果](preview.png)
@@ -17,9 +17,9 @@
 **herdr-folio** 是一个纯原生单文件 GPUI JS 插件（**零外部依赖、零后台常驻服务、零端口占用，原生通吃 Windows、macOS、Linux、WSL2 以及所有远端 SSH 机器空间**）：
 
 - **100% 无损原始 Markdown**：自动识别当前焦点所在的本机或远端 SSH / WSL2 空间，直接提取 **`agy`（Antigravity CLI）、`Claude Code`、`Codex`、`Pi`、`oh-my-pi`** 最近 10 条未经终端折行的原始回复。
-- **完整 Markdown 阅读模式**：浮窗直接把整条回复作为一篇可选择的 Obsidian 风格文档渲染，支持标题、列表、引用、链接、强调、表格和围栏代码。
-- **围栏代码一键复制**：代码块保留语言标签，并在 Markdown 文档中提供独立的复制按钮。
-- **弹窗 / 右侧双栏分屏随心切**：按 **``Alt + ` ``**（`Esc` 下方波浪键）或 **`Ctrl + Shift + Y`** 随时呼出悬浮阅读窗；点右上角 **`◫ 右侧分屏`** 即可像双栏 Obsidian / WebUI 一样固定在终端右侧自动同步最新回复。
+- **完整 Markdown 阅读 + 纯净代码卡片**：正文连续渲染标题、列表、引用、链接、强调与表格（自动适配深浅色主题）；每个围栏代码块以等宽无折行横向滚动卡片呈现，带 `#1`–`#N` 序号（支持键盘按 **`1`–`9`** 秒拷）、语言与行数、**`复制代码`** 及多行续行命令自动 **`复制为单行`**。
+- **精简顶栏与顺向历史翻页**：支持 **`全文` / `仅代码 (N)`** 一键过滤、带时间戳的时间正序翻页（`◀ 10/10 · HH:MM ▶`）、一键 **`复制全文`** 原始 Markdown，以及 **``Alt + ` ``** / **`Ctrl + Shift + Y`** 悬浮弹窗与 **`◫ 分屏`** 右侧双栏并排切换。
+- **按需终端去边框兜底 + 中英切换**：聚焦普通非 Agent 终端时，可直接在提示卡片内一键**读取当前终端屏幕（清洗边框）**；底栏右下角随时切换 **中文 / EN**。
 
 ---
 
@@ -39,8 +39,10 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humert
 
 ```powershell
 git clone https://github.com/humertank0/herdr-folio.git
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\herdr-folio\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\herdr-folio\install.ps1
 ```
+
+> 直接使用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` 在任意 Windows 10/11 上都可开箱即用，无需修改系统执行策略（`Set-ExecutionPolicy`）也无需 `Unblock-File`（若已安装 PowerShell 7 也可换成 `pwsh`）。
 
 **macOS / Linux:**
 
@@ -57,7 +59,7 @@ sh ./herdr-folio/install.sh
 
 ```powershell
 git pull --ff-only
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 macOS、Linux 或 WSL 环境执行 `git pull --ff-only`，然后运行 `sh ./install.sh`。
@@ -69,6 +71,7 @@ macOS、Linux 或 WSL 环境执行 `git pull --ff-only`，然后运行 `sh ./ins
 | 默认快捷键 | 作用范围 | 功能 |
 |---|---|---|
 | ``Alt + ` `` 或 `Ctrl + Shift + Y` | 全局 | 打开 / 关闭 Folio 阅读弹窗 |
+| `1` – `9` | Folio 面板内 | 一键复制第 `#1` – `#9` 个代码块 |
 | `[` / `]` | Folio 面板内 | 切换上一条 / 下一条历史回复 |
 | `r` | Folio 面板内 | 手动刷新 |
 | `Esc` | 弹窗模式 | 关闭弹窗 |

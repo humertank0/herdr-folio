@@ -54,6 +54,33 @@ foreach ($fileName in @("mod.json", "main.js", ".herdr-folio")) {
     }
 }
 
+function ConvertTo-OrderedDict {
+    param([Parameter(ValueFromPipeline = $true)]$InputObject)
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        $ht = [ordered]@{}
+        foreach ($k in $InputObject.Keys) {
+            $ht[$k] = ConvertTo-OrderedDict $InputObject[$k]
+        }
+        return $ht
+    }
+    if ($InputObject -is [PSCustomObject]) {
+        $ht = [ordered]@{}
+        foreach ($prop in $InputObject.PSObject.Properties) {
+            $ht[$prop.Name] = ConvertTo-OrderedDict $prop.Value
+        }
+        return $ht
+    }
+    if (($InputObject -is [System.Collections.IEnumerable]) -and -not ($InputObject -is [string])) {
+        $list = @()
+        foreach ($item in $InputObject) {
+            $list += ,(ConvertTo-OrderedDict $item)
+        }
+        return ,$list
+    }
+    return $InputObject
+}
+
 $keysPath = Join-Path $HomeDir "keys.json"
 $keysExisted = Test-Path -LiteralPath $keysPath
 $existingAcl = $null
@@ -64,86 +91,96 @@ if ($keysExisted) {
         throw "Failed to read NTFS ACL from '$keysPath'; aborting to preserve existing file permissions."
     }
     $rawKeys = Get-Content -LiteralPath $keysPath -Raw -Encoding UTF8
-    $keys = if ([string]::IsNullOrWhiteSpace($rawKeys)) { @{ global = @{} } } else { $rawKeys | ConvertFrom-Json -AsHashtable }
+    $keys = if ([string]::IsNullOrWhiteSpace($rawKeys)) { [ordered]@{ global = [ordered]@{} } } else { ConvertTo-OrderedDict ($rawKeys | ConvertFrom-Json) }
 } else {
-    $keys = @{ global = @{} }
+    $keys = [ordered]@{ global = [ordered]@{} }
 }
-if (-not ($keys -is [hashtable])) {
+if (-not ($keys -is [System.Collections.IDictionary])) {
     throw "Unexpected root structure in '$keysPath' (expected a JSON object)."
 }
-if (-not $keys.ContainsKey("global") -or $null -eq $keys["global"]) {
-    $keys["global"] = @{}
+if (-not $keys.Contains("global") -or $null -eq $keys["global"]) {
+    $keys["global"] = [ordered]@{}
+}
+if (-not ($keys["global"] -is [System.Collections.IDictionary])) {
+    throw "Expected 'global' in '$keysPath' to be a JSON object."
 }
 
 $defaults = [ordered]@{
     'alt-`'        = 'mod.open:folio'
     'ctrl-shift-y' = 'mod.open:folio'
 }
+$keysChanged = -not $keysExisted
 foreach ($k in $defaults.Keys) {
-    if (-not $keys["global"].ContainsKey($k)) {
+    if (-not $keys["global"].Contains($k)) {
         $keys["global"][$k] = $defaults[$k]
+        $keysChanged = $true
         Write-Host "Bound $k -> $($defaults[$k])"
     } else {
         Write-Host "Kept existing binding for ${k}: $($keys['global'][$k])"
     }
 }
 
-$json = ($keys | ConvertTo-Json -Depth 10) + "`n"
-$utf8Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($json)
-$keysTmp = "$keysPath.tmp.$PID"
-if (Test-Path -LiteralPath $keysTmp) {
-    Remove-Item -LiteralPath $keysTmp -Force
-}
-try {
-    # 1. Create an empty 0-byte temp file with exclusive access first
-    $initStream = [System.IO.File]::Open(
-        $keysTmp,
-        [System.IO.FileMode]::CreateNew,
-        [System.IO.FileAccess]::Write,
-        [System.IO.FileShare]::None
-    )
-    $initStream.Close()
-
-    # 2. Apply restrictive ACL onto the 0-byte file BEFORE writing any configuration content (fail closed)
-    if ($keysExisted) {
-        Set-Acl -LiteralPath $keysTmp -AclObject $existingAcl
-    } else {
-        $ownerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-        $systemSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-        $adminsSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
-        $newAcl = [System.Security.AccessControl.FileSecurity]::new()
-        $newAcl.SetAccessRuleProtection($true, $false)
-        foreach ($sid in @($ownerSid, $systemSid, $adminsSid)) {
-            if ($null -ne $sid) {
-                $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-                    $sid,
-                    [System.Security.AccessControl.FileSystemRights]::FullControl,
-                    [System.Security.AccessControl.AccessControlType]::Allow
-                )
-                $newAcl.AddAccessRule($rule)
-            }
-        }
-        Set-Acl -LiteralPath $keysTmp -AclObject $newAcl
-    }
-
-    # 3. Write configuration bytes only after the file's ACL is locked down, flush to disk, and replace atomically
-    $writeStream = [System.IO.File]::Open(
-        $keysTmp,
-        [System.IO.FileMode]::Truncate,
-        [System.IO.FileAccess]::Write,
-        [System.IO.FileShare]::None
-    )
-    try {
-        $writeStream.Write($utf8Bytes, 0, $utf8Bytes.Length)
-        $writeStream.Flush($true)
-    } finally {
-        $writeStream.Close()
-    }
-
-    Move-AtomicFile -Source $keysTmp -Destination $keysPath
-} finally {
+if ($keysChanged) {
+    $json = ($keys | ConvertTo-Json -Depth 10) + "`n"
+    $utf8Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($json)
+    $keysTmp = "$keysPath.tmp.$PID"
     if (Test-Path -LiteralPath $keysTmp) {
-        Remove-Item -LiteralPath $keysTmp -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $keysTmp -Force
+    }
+    try {
+        # 1. Create an empty 0-byte temp file with exclusive access first
+        $initStream = [System.IO.File]::Open(
+            $keysTmp,
+            [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None
+        )
+        $initStream.Close()
+
+        # 2. Apply restrictive DACL onto the 0-byte file BEFORE writing any configuration content (fail closed, without changing NTFS Owner)
+        if ($keysExisted) {
+            $daclOnlyAcl = [System.Security.AccessControl.FileSecurity]::new()
+            $accessSddl = $existingAcl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+            $daclOnlyAcl.SetSecurityDescriptorSddlForm($accessSddl, [System.Security.AccessControl.AccessControlSections]::Access)
+            Set-Acl -LiteralPath $keysTmp -AclObject $daclOnlyAcl
+        } else {
+            $ownerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $systemSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+            $adminsSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+            $newAcl = [System.Security.AccessControl.FileSecurity]::new()
+            $newAcl.SetAccessRuleProtection($true, $false)
+            foreach ($sid in @($ownerSid, $systemSid, $adminsSid)) {
+                if ($null -ne $sid) {
+                    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                        $sid,
+                        [System.Security.AccessControl.FileSystemRights]::FullControl,
+                        [System.Security.AccessControl.AccessControlType]::Allow
+                    )
+                    $newAcl.AddAccessRule($rule)
+                }
+            }
+            Set-Acl -LiteralPath $keysTmp -AclObject $newAcl
+        }
+
+        # 3. Write configuration bytes only after the file's ACL is locked down, flush to disk, and replace atomically
+        $writeStream = [System.IO.File]::Open(
+            $keysTmp,
+            [System.IO.FileMode]::Truncate,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None
+        )
+        try {
+            $writeStream.Write($utf8Bytes, 0, $utf8Bytes.Length)
+            $writeStream.Flush($true)
+        } finally {
+            $writeStream.Close()
+        }
+
+        Move-AtomicFile -Source $keysTmp -Destination $keysPath
+    } finally {
+        if (Test-Path -LiteralPath $keysTmp) {
+            Remove-Item -LiteralPath $keysTmp -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

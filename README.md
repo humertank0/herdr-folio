@@ -17,11 +17,9 @@ Terminal coding agents (`agy`, `claude`, `codex`, `pi`, `omp`) draw code blocks 
 **Folio** sits inside Herdr as a zero-daemon, single-file pure-JS native mod (zero dependencies, zero open ports, works on **Windows, macOS, Linux, WSL2, and remote SSH machines**):
 
 - **Lossless raw Markdown**: Reads the last 10 raw unwrapped assistant replies directly from **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, **Pi**, and **oh-my-pi**—locally or across remote SSH / WSL spaces.
-- **Full Markdown reader**: The popup opens the complete assistant reply as one selectable Obsidian-style document with headings, lists, quotes, links, emphasis, tables, and fenced code.
-- **One-click code copy**: Fenced code blocks keep their language label and get a `Copy` button while remaining inside the Markdown document.
-- **Popup or Dual-Pane WebUI feel**: Press ``Alt + ` `` (or `Ctrl + Shift + Y`) for an instant overlay, or click **`◫ Split Right`** to dock Folio beside your terminal like an Obsidian split pane.
-- **Universal fallbacks**: Includes **Clipboard** mode (splits `/copy` Markdown into individual copyable code cards) and **Terminal** mode (strips TUI borders `│`/`┃` from any terminal screen).
-- **Bilingual UI**: Built-in **EN / 中文** one-click switch.
+- **Full Markdown reader & WYSIWYG code cards**: Renders headings, lists, quotes, links, emphasis, and tables continuously in theme-aware Markdown, with inline unwrapped monospace code cards featuring `#1`–`#N` badges (`1`–`9` hotkeys), language & line count, **`Copy`**, and automatic **`Copy 1-line`** for `\` / `` ` `` shell continuations.
+- **Streamlined top bar**: Filter to **`Code (N)`** to focus only on code blocks, step chronologically through turns (`◀ 10/10 · HH:MM ▶`), copy the entire raw reply with **`Copy MD`**, or dock beside your terminal with **`◫ Split`** (``Alt + ` `` / `Ctrl + Shift + Y` toggles the popup).
+- **On-demand terminal screen fallback & bilingual UI**: When focused on a non-agent terminal, click **Read & clean terminal screen** to strip TUI borders (`│`/`┃`); switch **EN / 中文** anytime from the footer.
 
 ---
 
@@ -41,8 +39,10 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/humert
 
 ```powershell
 git clone https://github.com/humertank0/herdr-folio.git
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\herdr-folio\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\herdr-folio\install.ps1
 ```
+
+> Using `powershell -NoProfile -ExecutionPolicy Bypass -File ...` works out-of-the-box on Windows 10/11 without changing `ExecutionPolicy` or running `Unblock-File` (`pwsh` works identically if PowerShell 7 is installed).
 
 **macOS / Linux:**
 
@@ -59,7 +59,7 @@ From the cloned repository, pull the latest commit and run the installer again.
 
 ```powershell
 git pull --ff-only
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 On macOS, Linux, or WSL, run `git pull --ff-only` followed by `sh ./install.sh`.
