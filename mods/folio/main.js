@@ -994,6 +994,34 @@ def safe_under_root(candidate, root):
     except Exception:
         return None
 
+def decode_text(raw):
+    if not isinstance(raw, (bytes, bytearray)):
+        return str(raw)
+    data = bytes(raw)
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if data.startswith(b"\xef\xbb\xbf"):
+        try:
+            return data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+    candidates = []
+    for enc in ("utf-8", "gb18030", "utf-16-le", "utf-16-be"):
+        try:
+            text = data.decode(enc)
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+        replacement = text.count("\ufffd")
+        controls = sum(1 for ch in text if ord(ch) < 9 or 13 < ord(ch) < 32)
+        candidates.append((replacement * 100000 + controls, text))
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+    return data.decode("utf-8", errors="replace")
+
 def read_bounded_json(path, max_bytes=16384):
     try:
         if is_reparse_or_link(path):
@@ -1007,7 +1035,7 @@ def read_bounded_json(path, max_bytes=16384):
             raw = fp.read(max_bytes + 1)
         if len(raw) == 0 or len(raw) > max_bytes:
             return None
-        return json.loads(raw.decode("utf-8", errors="ignore"))
+        return json.loads(decode_text(raw))
     except Exception:
         return None
 
@@ -1019,7 +1047,7 @@ def head_lines(path, count=25, max_bytes=65536, max_line=524288):
         if not raw:
             return []
         chunk = raw[:max_bytes]
-        lines = chunk.decode("utf-8", errors="ignore").splitlines()
+        lines = decode_text(chunk).splitlines()
         if len(raw) > max_bytes and not chunk.endswith((b"\\n", b"\\r")):
             lines = lines[:-1]
         return [l for l in lines[:count] if l and len(l) <= max_line]
@@ -1034,7 +1062,7 @@ def tail_lines(path, max_bytes=1500000, max_line=524288):
             if start > 0:
                 fp.seek(start)
             raw = fp.read(sz - start)
-        lines = raw.decode("utf-8", errors="ignore").splitlines()
+        lines = decode_text(raw).splitlines()
         if start > 0 and lines:
             lines = lines[1:]
         return [l for l in lines if l and len(l) <= max_line]
@@ -1760,6 +1788,27 @@ function safeUnderRoot(candidate, root) {
   }
 }
 
+function decodeText(buf) {
+  if (!Buffer.isBuffer(buf)) return String(buf ?? "");
+  if (buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) {
+    try { return new TextDecoder(buf[0] === 0xff ? "utf-16le" : "utf-16be").decode(buf); } catch {}
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    try { return new TextDecoder("utf-8").decode(buf); } catch {}
+  }
+  const candidates = [];
+  for (const enc of ["utf-8", "gb18030", "utf-16le", "utf-16be"]) {
+    try {
+      const text = new TextDecoder(enc).decode(buf);
+      const replacement = (text.match(/\ufffd/g) || []).length;
+      const controls = [...text].filter(ch => ch.charCodeAt(0) < 9 || (ch.charCodeAt(0) > 13 && ch.charCodeAt(0) < 32)).length;
+      candidates.push({ score: replacement * 100000 + controls, text });
+    } catch {}
+  }
+  candidates.sort((a, b) => a.score - b.score);
+  return candidates[0]?.text ?? buf.toString("utf8");
+}
+
 function readBoundedJson(file, maxBytes = 16384) {
   let fd = null;
   try {
@@ -1769,7 +1818,7 @@ function readBoundedJson(file, maxBytes = 16384) {
     const buf = Buffer.alloc(Math.min(lst.size, maxBytes));
     const got = fs.readSync(fd, buf, 0, buf.length, 0);
     if (got <= 0) return null;
-    return JSON.parse(buf.subarray(0, got).toString("utf8"));
+    return JSON.parse(decodeText(buf.subarray(0, got)));
   } catch {
     return null;
   } finally {
@@ -1806,7 +1855,7 @@ function readHeadLines(file, maxBytes = 65536, maxLines = 25, maxLine = 524288) 
     const buf = Buffer.alloc(len);
     fs.readSync(fd, buf, 0, len, 0);
     const chunk = buf.subarray(0, Math.min(len, maxBytes));
-    let lines = chunk.toString("utf8").split(/\\r?\\n/);
+    let lines = decodeText(chunk).split(/\\r?\\n/);
     if (len > maxBytes && chunk[chunk.length - 1] !== 10 && chunk[chunk.length - 1] !== 13) {
       lines.pop();
     }
@@ -1825,7 +1874,7 @@ function readTailLines(file, maxBytes = 1500000, maxLine = 524288) {
     fd = fs.openSync(file, "r");
     const buf = Buffer.alloc(len);
     fs.readSync(fd, buf, 0, len, start);
-    const lines = buf.toString("utf8").split(/\\r?\\n/);
+    const lines = decodeText(buf).split(/\\r?\\n/);
     if (start > 0) lines.shift();
     return lines.filter(l => l.length > 0 && l.length <= maxLine);
   } catch { return []; }
