@@ -18,8 +18,8 @@ Terminal coding agents (`agy`, `claude`, `codex`, `pi`, `omp`) draw code blocks 
 
 - **Lossless raw Markdown**: Reads the last 10 raw unwrapped assistant replies directly from **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, **Pi**, and **oh-my-pi**—locally or across remote SSH / WSL spaces.
 - **Full Markdown reader & WYSIWYG code cards**: Renders headings, lists, quotes, links, emphasis, and tables continuously in theme-aware Markdown, with inline unwrapped monospace code cards featuring `#1`–`#N` badges (`1`–`9` hotkeys), language & line count, **`Copy`**, and automatic **`Copy 1-line`** for `\` / `` ` `` shell continuations.
-- **Streamlined top bar**: Filter to **`Code (N)`** to focus only on code blocks, step chronologically through turns (`◀ 10/10 · HH:MM ▶`), copy the entire raw reply with **`Copy MD`**, or dock beside your terminal with **`◫ Split`** (``Alt + ` `` / `Ctrl + Shift + Y` toggles the popup).
-- **On-demand terminal screen fallback, version check & bilingual UI**: When focused on a non-agent terminal, click **Read & clean terminal screen** to strip TUI borders (`│`/`┃`); click the footer version badge (`v0.2.0`) anytime for an anonymous read-only update check, or switch **EN / 中文** beside it.
+- **Streamlined top bar & sticky split-pane anchoring**: Filter to **`Code (N)`** to focus only on code blocks, step chronologically through turns (`◀ 10/10 · HH:MM ▶`), copy the entire raw reply with **`Copy MD`**, or dock beside your terminal with **`◫ Split`** (``Alt + ` `` / `Ctrl + Shift + Y` toggles the popup). When docked in a split tab, Folio stays locked onto your coding agent even while you click a sibling `bash` or `PowerShell` pane to paste and run commands.
+- **On-demand terminal screen fallback, version check & bilingual UI**: When focused on a non-agent terminal, click **Read & clean terminal screen** to strip TUI borders (`│`/`┃`); click the footer version badge (`v0.2.1`) anytime for an anonymous read-only update check, or switch **EN / 中文** beside it.
 
 ---
 
@@ -110,7 +110,7 @@ Pick whichever binding feels most natural on your keyboard (note: `keys.json` is
 
 ## Data Privacy
 
-Folio reads session transcripts locally (or over your own Herdr SSH / WSL connection for remote spaces) in read-only mode. It makes zero background network requests and never uploads conversation data, code snippets, or telemetry to any third party. Only when you manually click the version badge (`v0.2.0`) in the footer does it perform an anonymous read-only tag check against `https://github.com/humertank0/herdr-folio`.
+Folio reads session transcripts locally (or over your own Herdr SSH / WSL connection for remote spaces) in read-only mode. It makes zero background network requests and never uploads conversation data, code snippets, or telemetry to any third party. Only when you manually click the version badge (`v0.2.1`) in the footer does it perform an anonymous read-only tag check against `https://github.com/humertank0/herdr-folio`.
 
 ## Uninstall
 

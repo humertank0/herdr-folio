@@ -18,7 +18,7 @@ import {
   window,
 } from "herdr";
 
-export const FOLIO_VERSION = "0.2.0";
+export const FOLIO_VERSION = "0.2.1";
 export const FOLIO_REPO_URL = "https://github.com/humertank0/herdr-folio";
 
 export const MAX_TURN_CHARS = 80000;
@@ -58,6 +58,103 @@ export function normalizeAgentKind(app, programKey) {
     if (KNOWN_AGENT_MAP.has(clean)) return KNOWN_AGENT_MAP.get(clean);
   }
   return "";
+}
+
+let lastSplitSeedTerminal = "";
+
+export function resolvePaneAgentKind(pane, allAgents = [], allTerms = []) {
+  if (!pane) return "";
+  const termAddr = pane.terminal || "";
+  const agentObj = termAddr ? allAgents.find((a) => a.address === termAddr) : null;
+  const termObj = termAddr
+    ? allTerms.find((x) => x.address === termAddr && x.state !== "finished")
+    : null;
+  return normalizeAgentKind(
+    pane?.app ?? agentObj?.app ?? termObj?.agent,
+    pane?.program?.key ?? agentObj?.program?.key ?? termObj?.program?.key
+  );
+}
+
+export function selectTargetTerminal({
+  isOverlay = false,
+  ownPaneId = "",
+  focusedInfo = null,
+  allPanes = [],
+  allSpaces = [],
+  allAgents = [],
+  allTerms = [],
+  prevAnchoredTerminal = "",
+  seedTerminal = "",
+} = {}) {
+  const panesList = Array.isArray(allPanes) ? allPanes : [];
+  const spacesList = Array.isArray(allSpaces) ? allSpaces : [];
+  const agentsList = Array.isArray(allAgents) ? allAgents : [];
+  const termsList = Array.isArray(allTerms) ? allTerms : [];
+
+  const activeSpace = spacesList.find((s) => s.active) ?? spacesList[0] ?? null;
+  const activeTab = activeSpace?.tabs?.find((tb) => tb.active) ?? activeSpace?.tabs?.[0] ?? null;
+
+  if (!isOverlay) {
+    const ownPane = ownPaneId ? (panesList.find((p) => p.pane === ownPaneId) ?? null) : null;
+    const hostTabId = ownPane?.tab || focusedInfo?.tab || activeTab?.id || "";
+    const tabPanes = hostTabId
+      ? panesList.filter((p) => p.tab === hostTabId && p.terminal)
+      : panesList.filter((p) => p.terminal);
+
+    const focusedInTab = focusedInfo?.terminal
+      ? (tabPanes.find((p) => p.terminal === focusedInfo.terminal) ?? null)
+      : null;
+
+    if (focusedInTab && resolvePaneAgentKind(focusedInTab, agentsList, termsList)) {
+      return { targetPane: focusedInTab, anchoredTerminal: focusedInTab.terminal };
+    }
+
+    const anchorAddr = prevAnchoredTerminal || seedTerminal || "";
+    const anchoredPane = anchorAddr
+      ? (tabPanes.find((p) => p.terminal === anchorAddr) ?? null)
+      : null;
+    if (anchoredPane && resolvePaneAgentKind(anchoredPane, agentsList, termsList)) {
+      return { targetPane: anchoredPane, anchoredTerminal: anchoredPane.terminal };
+    }
+
+    const firstAgentPane =
+      tabPanes.find((p) => Boolean(resolvePaneAgentKind(p, agentsList, termsList))) ?? null;
+    if (firstAgentPane) {
+      return { targetPane: firstAgentPane, anchoredTerminal: firstAgentPane.terminal };
+    }
+
+    return {
+      targetPane: focusedInTab ?? tabPanes[0] ?? null,
+      anchoredTerminal: "",
+    };
+  }
+
+  let targetPane = null;
+  if (focusedInfo?.terminal) {
+    targetPane = panesList.find((p) => p.terminal === focusedInfo.terminal) ?? null;
+  }
+  if (!targetPane && focusedInfo?.tab) {
+    const tabPanes = panesList.filter((p) => p.tab === focusedInfo.tab && p.terminal);
+    targetPane =
+      tabPanes.find((p) => Boolean(resolvePaneAgentKind(p, agentsList, termsList))) ??
+      tabPanes.find((p) => p.program?.agent) ??
+      tabPanes[0] ??
+      null;
+  }
+  if (!targetPane && activeTab) {
+    const tabPanes = panesList.filter((p) => p.tab === activeTab.id && p.terminal);
+    targetPane =
+      tabPanes.find((p) => Boolean(resolvePaneAgentKind(p, agentsList, termsList))) ??
+      tabPanes.find((p) => p.program?.agent) ??
+      tabPanes[0] ??
+      null;
+  }
+
+  const kind = resolvePaneAgentKind(targetPane, agentsList, termsList);
+  return {
+    targetPane,
+    anchoredTerminal: kind && targetPane?.terminal ? targetPane.terminal : prevAnchoredTerminal || "",
+  };
 }
 
 export function normPathKey(raw) {
@@ -3109,6 +3206,7 @@ export default class FolioReader extends View {
     this.rev = 1;
     this.reqSeq = 0;
     this.closed = false;
+    this.anchoredTerminal = "";
     this.activePaneIdentity = "";
     this.activeProcSig = "";
     this.procWatchRunning = false;
@@ -3318,24 +3416,25 @@ export default class FolioReader extends View {
     const allAgents = agents();
     const allTerms = terminals();
     const activeSpace = allSpaces.find((s) => s.active);
-    let targetPane = null;
+    const isOverlay = Boolean(props()?.overlay);
+    const ownPaneId = props()?.pane || "";
+    const seedTerminal = !isOverlay && !this.anchoredTerminal ? lastSplitSeedTerminal : "";
+    if (seedTerminal) lastSplitSeedTerminal = "";
 
-    if (f?.terminal) {
-      targetPane = allPanes.find((p) => p.terminal === f.terminal) ?? null;
-    }
-    if (!targetPane && f?.tab) {
-      const tabPanes = allPanes.filter((p) => p.tab === f.tab && p.terminal);
-      targetPane = tabPanes.find((p) => p.program?.agent) ?? tabPanes[0] ?? null;
-    }
-    if (!targetPane && activeSpace) {
-      const activeTab = activeSpace.tabs.find((tb) => tb.active) ?? activeSpace.tabs[0];
-      if (activeTab) {
-        const tabPanes = allPanes.filter((p) => p.tab === activeTab.id && p.terminal);
-        targetPane = tabPanes.find((p) => p.program?.agent) ?? tabPanes[0] ?? null;
-      }
-    }
+    const { targetPane, anchoredTerminal } = selectTargetTerminal({
+      isOverlay,
+      ownPaneId,
+      focusedInfo: f,
+      allPanes,
+      allSpaces,
+      allAgents,
+      allTerms,
+      prevAnchoredTerminal: this.anchoredTerminal,
+      seedTerminal,
+    });
+    this.anchoredTerminal = anchoredTerminal;
 
-    const terminal = targetPane?.terminal ?? f?.terminal ?? null;
+    const terminal = targetPane?.terminal ?? (isOverlay ? f?.terminal ?? null : null);
     const machineFromTerm = terminal && terminal.includes("/") ? terminal.split("/")[0] : null;
     const machine = machineFromTerm ?? activeSpace?.machine ?? null;
     const agentObj = terminal ? allAgents.find((a) => a.address === terminal) : null;
@@ -3344,7 +3443,7 @@ export default class FolioReader extends View {
       targetPane?.app ?? agentObj?.app ?? termObj?.agent,
       targetPane?.program?.key ?? agentObj?.program?.key ?? termObj?.program?.key
     );
-    const cwd = targetPane?.cwd || termObj?.cwd || f?.cwd || "";
+    const cwd = targetPane?.cwd || termObj?.cwd || (isOverlay ? f?.cwd : "") || "";
     const status = targetPane?.status || agentObj?.status || "";
     const seq = agentObj?.seq ?? termObj?.turn ?? 0;
 
@@ -3374,7 +3473,16 @@ export default class FolioReader extends View {
       if (peerAddresses.size > 1) peerCount = peerAddresses.size;
     }
 
-    return { terminal, machine, agentKind, cwd, status, seq, peerCount };
+    return {
+      terminal,
+      paneId: targetPane?.pane ?? "",
+      machine,
+      agentKind,
+      cwd,
+      status,
+      seq,
+      peerCount,
+    };
   }
 
   isMachineUnavailable(machineName) {
@@ -4368,9 +4476,18 @@ export default class FolioReader extends View {
                 el
                   .child(
                     this.pill(t, "btn-dock", L.split, false, () => {
+                      lastSplitSeedTerminal =
+                        liveTarget?.agentKind && liveTarget?.terminal ? liveTarget.terminal : "";
                       if (ov) closeOverlay(ov);
-                      if (focused()?.pane) {
-                        run("pane.split", { direction: "right", mod: "folio" });
+                      const focusedPane = focused()?.pane;
+                      const splitTargetPane = focusedPane || liveTarget?.paneId || "";
+                      if (splitTargetPane) {
+                        run(
+                          "pane.split",
+                          focusedPane
+                            ? { direction: "right", mod: "folio" }
+                            : { pane: splitTargetPane, direction: "right", mod: "folio" }
+                        );
                       }
                     })
                   )
