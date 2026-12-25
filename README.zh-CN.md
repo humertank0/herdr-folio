@@ -1,5 +1,8 @@
 # herdr-folio
 
+[![最新版本](https://img.shields.io/github/v/tag/humertank0/herdr-folio?sort=semver&label=version&color=2f81f7)](https://github.com/humertank0/herdr-folio/releases)
+[![开源协议: MIT](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+
 [English](README.md) · 简体中文
 
 **专为 [Herdr](https://herdr.dev) 桌面端打造的 Obsidian 风格 Markdown 阅读与代码块一键复制插件。**
@@ -10,16 +13,20 @@
 ### 右侧双栏并排分屏模式（点击 `◫ 右侧分屏`）
 ![Folio 在 Herdr 中与终端左右并排分屏效果](preview-split.png)
 
+### 原生离线 Mermaid 流程图 / 时序图预览（`预览 / 源码` 切换 + `↗ 放大` 自由拖拽画布）
+![Folio 原生 GPUI 渲染 Mermaid 流程图与时序图效果](preview-mermaid.png)
+
 ## 解决什么痛点？
 
 在终端里跑 `agy`、`claude`、`codex`、`pi`、`omp` 等 TUI 智能体时，长命令会被限制在带缩进边距的卡片框里**强制硬换行并插入前导空格**。直接用鼠标框选复制多行 `bash` 或 `PowerShell` 命令，粘贴出来经常断成几截报错；而自带的 `/copy` 又会把整篇回复连同解释文字一起复制下来。
 
-**herdr-folio** 是一个纯原生单文件 GPUI JS 插件（**零外部依赖、零后台常驻服务、零端口占用，原生通吃 Windows、macOS、Linux、WSL2 以及所有远端 SSH 机器空间**）：
+**herdr-folio** 是一个纯原生轻量 GPUI JS 插件（**零外部依赖、零后台常驻服务、零端口占用，原生通吃 Windows、macOS、Linux、WSL2 以及所有远端 SSH 机器空间**）：
 
 - **100% 无损原始 Markdown**：自动识别当前焦点所在的本机或远端 SSH / WSL2 空间，直接提取 **`agy`（Antigravity CLI）、`Claude Code`、`Codex`、`Pi`、`oh-my-pi`** 最近 10 条未经终端折行的原始回复。
 - **完整 Markdown 阅读 + 纯净代码卡片**：正文连续渲染标题、列表、引用、链接、强调与表格（自动适配深浅色主题）；每个围栏代码块以等宽无折行横向滚动卡片呈现，带 `#1`–`#N` 序号（支持键盘按 **`1`–`9`** 秒拷）、语言与行数、**`复制代码`** 及多行续行命令自动 **`复制为单行`**。
+- **原生离线 Mermaid 流程图预览与独立大图窗**：纯本地 GPU 矢量渲染 `flowchart` / `graph`（支持多行中文 `<br/>` 与 `subgraph` 子图）、`sequenceDiagram` 时序图与 `stateDiagram` 状态图；卡片支持左键抓手自由拖拽平移与 **`预览 / 源码`** 一键切换，点击 **`↗ 放大`** 可在 `92%×88%` 大屏画布或可拖拽 **`📌 悬浮独立窗`** 中自由拖拽、以鼠标指针为中心矢量无损缩放（`Ctrl + 滚轮` / `−` / `+` / `居中`）与同回复多图切换。
 - **精简顶栏、顺向历史翻页与分屏防切走丢失**：支持 **`全文` / `仅代码 (N)`** 一键过滤、带时间戳的时间正序翻页（`◀ 10/10 · HH:MM ▶`）、一键 **`复制全文`** 原始 Markdown，以及 **``Alt + ` ``** / **`Ctrl + Shift + Y`** 悬浮弹窗与 **`◫ 分屏`** 右侧双栏并排切换。分屏停靠在标签页右侧时，切到同标签页的 `bash` / `PowerShell` 面板粘贴执行命令也不会清空当前 Agent 内容。
-- **按需终端去边框兜底、版本检查与中英切换**：聚焦普通非 Agent 终端时，可直接在提示卡片内一键**读取当前终端屏幕（清洗边框）**；底栏右下角显示当前版本 `v0.2.1`（点击可手动匿名检查新版本）并可随时切换 **中文 / EN**。
+- **按需终端去边框兜底、版本检查与中英切换**：聚焦普通非 Agent 终端时，可直接在提示卡片内一键**读取当前终端屏幕（清洗边框）**；底栏右下角显示当前版本 `v0.3.0`（点击可手动匿名检查新版本）并可随时切换 **中文 / EN**。
 
 ---
 
@@ -112,7 +119,7 @@ macOS、Linux 或 WSL 环境执行 `git pull --ff-only`，然后运行 `sh ./ins
 
 ## 数据隐私
 
-Folio 以只读方式在本地读取会话记录（远端空间仅通过你自己的 Herdr SSH / WSL 连接读取），**不发起任何后台网络请求**，也绝不向任何外部服务上传对话内容、代码片段或遥测数据。仅当你**手动点击**底栏右下角的版本号（`v0.2.1`）时，才会向公开仓库 `https://github.com/humertank0/herdr-folio` 发起一次免登录的匿名只读版本标签查询。
+Folio 以只读方式在本地读取会话记录（远端空间仅通过你自己的 Herdr SSH / WSL 连接读取），**不发起任何后台网络请求**，也绝不向任何外部服务上传对话内容、代码片段或遥测数据。仅当你**手动点击**底栏右下角的版本号（`v0.3.0`）时，才会向公开仓库 `https://github.com/humertank0/herdr-folio` 发起一次免登录的匿名只读版本标签查询。
 
 ## 卸载
 

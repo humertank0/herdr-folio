@@ -34,11 +34,12 @@ cleanup_mod_tmps() {
   rm -f \
     "$DST_MOD/.mod.json.tmp.$$" \
     "$DST_MOD/.main.js.tmp.$$" \
+    "$DST_MOD/.mermaid.js.tmp.$$" \
     "$DST_MOD/..herdr-folio.tmp.$$"
 }
 trap cleanup_mod_tmps EXIT INT TERM
 
-for fname in mod.json main.js .herdr-folio; do
+for fname in mod.json main.js mermaid.js .herdr-folio; do
   tmp="$DST_MOD/.$fname.tmp.$$"
   cp "$HERE/mods/folio/$fname" "$tmp"
   mv -f "$tmp" "$DST_MOD/$fname"

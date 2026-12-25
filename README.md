@@ -1,5 +1,8 @@
 # herdr-folio
 
+[![Latest Version](https://img.shields.io/github/v/tag/humertank0/herdr-folio?sort=semver&label=version&color=2f81f7)](https://github.com/humertank0/herdr-folio/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+
 English · [简体中文](README.zh-CN.md)
 
 **Obsidian-style Markdown & one-click code-block reader for the [Herdr](https://herdr.dev) desktop app.**
@@ -10,16 +13,20 @@ English · [简体中文](README.zh-CN.md)
 ### Side-by-Side Split Pane (`◫ Split Right`)
 ![Folio docked beside terminal in Herdr](preview-split.png)
 
+### Native Offline Mermaid Preview (`Preview / Code` + `↗ Expand` 2D Canvas)
+![Folio native GPUI Mermaid flowchart and sequence diagram preview](preview-mermaid.png)
+
 ## Why
 
 Terminal coding agents (`agy`, `claude`, `codex`, `pi`, `omp`) draw code blocks inside indented TUI boxes and hard-wrap long lines at the terminal edge. Drag-selecting a multi-line `bash` or `PowerShell` command copies fake line breaks and leading box spaces that break your command when pasted.
 
-**Folio** sits inside Herdr as a zero-daemon, single-file pure-JS native mod (zero dependencies, zero open ports, works on **Windows, macOS, Linux, WSL2, and remote SSH machines**):
+**Folio** sits inside Herdr as a zero-daemon, pure-JS native mod (zero dependencies, zero open ports, works on **Windows, macOS, Linux, WSL2, and remote SSH machines**):
 
 - **Lossless raw Markdown**: Reads the last 10 raw unwrapped assistant replies directly from **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, **Pi**, and **oh-my-pi**—locally or across remote SSH / WSL spaces.
 - **Full Markdown reader & WYSIWYG code cards**: Renders headings, lists, quotes, links, emphasis, and tables continuously in theme-aware Markdown, with inline unwrapped monospace code cards featuring `#1`–`#N` badges (`1`–`9` hotkeys), language & line count, **`Copy`**, and automatic **`Copy 1-line`** for `\` / `` ` `` shell continuations.
+- **Native offline Mermaid diagram preview & zoomable window**: Renders `flowchart` / `graph`, `sequenceDiagram`, and `stateDiagram` blocks natively on the GPU (`Preview` / `Code` one-click toggle, 2D drag-to-pan, zero WebView, zero external network leaks), plus **`↗ Expand`** to inspect wide diagrams in a `92%×88%` zoomable lightbox dialog or a draggable independent floating window (`📌 Float window`).
 - **Streamlined top bar & sticky split-pane anchoring**: Filter to **`Code (N)`** to focus only on code blocks, step chronologically through turns (`◀ 10/10 · HH:MM ▶`), copy the entire raw reply with **`Copy MD`**, or dock beside your terminal with **`◫ Split`** (``Alt + ` `` / `Ctrl + Shift + Y` toggles the popup). When docked in a split tab, Folio stays locked onto your coding agent even while you click a sibling `bash` or `PowerShell` pane to paste and run commands.
-- **On-demand terminal screen fallback, version check & bilingual UI**: When focused on a non-agent terminal, click **Read & clean terminal screen** to strip TUI borders (`│`/`┃`); click the footer version badge (`v0.2.1`) anytime for an anonymous read-only update check, or switch **EN / 中文** beside it.
+- **On-demand terminal screen fallback, version check & bilingual UI**: When focused on a non-agent terminal, click **Read & clean terminal screen** to strip TUI borders (`│`/`┃`); click the footer version badge (`v0.3.0`) anytime for an anonymous read-only update check, or switch **EN / 中文** beside it.
 
 ---
 
@@ -110,7 +117,7 @@ Pick whichever binding feels most natural on your keyboard (note: `keys.json` is
 
 ## Data Privacy
 
-Folio reads session transcripts locally (or over your own Herdr SSH / WSL connection for remote spaces) in read-only mode. It makes zero background network requests and never uploads conversation data, code snippets, or telemetry to any third party. Only when you manually click the version badge (`v0.2.1`) in the footer does it perform an anonymous read-only tag check against `https://github.com/humertank0/herdr-folio`.
+Folio reads session transcripts locally (or over your own Herdr SSH / WSL connection for remote spaces) in read-only mode. It makes zero background network requests and never uploads conversation data, code snippets, or telemetry to any third party. Only when you manually click the version badge (`v0.3.0`) in the footer does it perform an anonymous read-only tag check against `https://github.com/humertank0/herdr-folio`.
 
 ## Uninstall
 

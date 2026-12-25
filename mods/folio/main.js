@@ -8,6 +8,7 @@ import {
   focused,
   hc,
   machines,
+  openOverlay,
   panes,
   props,
   run,
@@ -15,10 +16,16 @@ import {
   spaces,
   terminals,
   theme,
-  window,
+  window as herdrWindow,
 } from "herdr";
+import {
+  isMermaidLang,
+  parseMermaid,
+  layoutMermaid,
+  renderMermaidDiagram,
+} from "./mermaid.js";
 
-export const FOLIO_VERSION = "0.2.1";
+export const FOLIO_VERSION = "0.3.0";
 export const FOLIO_REPO_URL = "https://github.com/humertank0/herdr-folio";
 
 export const MAX_TURN_CHARS = 80000;
@@ -61,6 +68,7 @@ export function normalizeAgentKind(app, programKey) {
 }
 
 let lastSplitSeedTerminal = "";
+let activeMermaidViewerState = null;
 
 export function resolvePaneAgentKind(pane, allAgents = [], allTerms = []) {
   if (!pane) return "";
@@ -858,6 +866,15 @@ const I18N = {
     verUpdate: (v) => `⬆ v${v} available (click to copy update)`,
     verCopied: "✓ Copied update prompt for Agent",
     verErr: "Update check failed",
+    mmdPreview: "Preview",
+    mmdCode: "Code",
+    mmdExpand: "↗ Expand",
+    mmdUnsupported: "Diagram preview unavailable for this Mermaid syntax — showing source",
+    mmdFloatWin: "📌 Float window",
+    mmdLargeWin: "⛶ Large dialog",
+    mmdCenter: "Center",
+    mmdViewerTitle: "Folio · Mermaid",
+    mmdViewerHint: "Drag canvas or scroll to pan · Ctrl + wheel or − / + to zoom · 0 resets · Esc closes",
   },
   zh: {
     title: "Folio",
@@ -903,6 +920,15 @@ const I18N = {
     verUpdate: (v) => `⬆ 发现 v${v}（点击复制更新指令）`,
     verCopied: "✓ 已复制 Agent 更新指令",
     verErr: "检查更新失败",
+    mmdPreview: "预览",
+    mmdCode: "源码",
+    mmdExpand: "↗ 放大",
+    mmdUnsupported: "暂不支持该类 Mermaid 语法的图形预览，已显示源码",
+    mmdFloatWin: "📌 悬浮独立窗",
+    mmdLargeWin: "⛶ 大屏弹窗",
+    mmdCenter: "居中",
+    mmdViewerTitle: "Folio · 流程图预览",
+    mmdViewerHint: "按住左键拖动画布或滚轮平移 · Ctrl + 滚轮或 − / + 缩放 · 0 重置 · Esc 关闭",
   },
 };
 
@@ -3223,9 +3249,28 @@ export default class FolioReader extends View {
     this.pickingSession = false;
     this.pinnedSessions = this.loadPinnedSessions();
     this.ephemeralPins = new Map();
+    this.mermaidCache = new Map();
+    this.mermaidCardMode = new Map();
+    this.inlineMmdPan = new Map();
+    this.inlineMmdDrag = null;
+    this.inlineLastDragMoved = false;
+    this.viewerIdx = activeMermaidViewerState?.activeIdx ?? 0;
+    this.viewerZoom = activeMermaidViewerState?.savedZoom ?? 1.0;
+    this.viewerTab = activeMermaidViewerState?.savedTab ?? "preview";
+    this.viewerPanX = activeMermaidViewerState?.savedPanX ?? 24;
+    this.viewerPanY = activeMermaidViewerState?.savedPanY ?? 24;
+    this.viewerNeedsCenter = activeMermaidViewerState?.savedPanX === undefined;
+    this.viewerVpW = 0;
+    this.viewerVpH = 0;
+    this.viewerDrag = null;
     this.handle = cx.focus_handle();
 
     if (checking()) return;
+
+    if (props()?.mermaidViewer) {
+      this.handle.focus();
+      return;
+    }
 
     if (props()?.overlay) {
       this.handle.focus();
@@ -3237,6 +3282,10 @@ export default class FolioReader extends View {
   async close() {
     this.closed = true;
     this.reqSeq += 1;
+    const p = props();
+    if (p?.mermaidViewer && activeMermaidViewerState?.overlayId === p?.overlay) {
+      activeMermaidViewerState.overlayId = "";
+    }
   }
 
   loadPinnedSessions() {
@@ -3495,12 +3544,12 @@ export default class FolioReader extends View {
     if (checking() || this.closed || this.procWatchRunning) return;
     this.procWatchRunning = true;
     const step = (cxTimer) => {
-      if (this.closed || checking() || window()?.visible === false) {
+      if (this.closed || checking() || herdrWindow()?.visible === false) {
         this.procWatchRunning = false;
         return;
       }
       cxTimer.timer.after(2000, (cxNext) => {
-        if (this.closed || checking() || window()?.visible === false) {
+        if (this.closed || checking() || herdrWindow()?.visible === false) {
           this.procWatchRunning = false;
           return;
         }
@@ -3519,7 +3568,7 @@ export default class FolioReader extends View {
             cxNext.spawn(async (cxAsync) => {
               try {
                 const pInfo = await this.inspectTerminalProcess(watchedTerminal, watchedKind, target.machine);
-                if (window()?.visible === false) return;
+                if (herdrWindow()?.visible === false) return;
                 const nowTarget = this.resolveTarget();
                 const currentResolvedPaneId = `${nowTarget.machine ?? "local"}|${nowTarget.terminal ?? ""}|${nowTarget.agentKind}|${normPathKey(nowTarget.cwd)}`;
                 if (
@@ -4012,11 +4061,531 @@ export default class FolioReader extends View {
       );
   }
 
-  // Bounded pure plain-text WYSIWYG code card:
+  getCachedMermaid(cleanCode) {
+    if (!cleanCode) return { ok: false, reason: "empty", diagramType: "" };
+    if (this.mermaidCache.has(cleanCode)) {
+      return this.mermaidCache.get(cleanCode);
+    }
+    let parsed;
+    try {
+      parsed = parseMermaid(cleanCode);
+    } catch {
+      parsed = { ok: false, reason: "parse_error", diagramType: "" };
+    }
+    while (this.mermaidCache.size >= 40) {
+      const oldest = this.mermaidCache.keys().next().value;
+      this.mermaidCache.delete(oldest);
+    }
+    this.mermaidCache.set(cleanCode, parsed);
+    return parsed;
+  }
+
+  openMermaidViewer(segIndex, allMermaidSegs, windowKind = "dialog") {
+    const list = (allMermaidSegs || [])
+      .map((s) => ({
+        index: s.index,
+        code: sanitizeText(s.code).replace(/\s+$/, ""),
+      }))
+      .filter((d) => d.code.length > 0);
+    if (list.length === 0) return;
+
+    const foundIdx = list.findIndex((d) => d.index === segIndex);
+    if (activeMermaidViewerState?.overlayId) {
+      try {
+        closeOverlay(activeMermaidViewerState.overlayId);
+      } catch {}
+    }
+
+    activeMermaidViewerState = {
+      diagrams: list,
+      activeIdx: foundIdx >= 0 ? foundIdx : 0,
+      sourceLabel: this.sourceLabel || "",
+      windowKind,
+      savedZoom: 1.0,
+      savedTab: "preview",
+      savedPanX: undefined,
+      savedPanY: undefined,
+      overlayId: "",
+    };
+
+    const spec =
+      windowKind === "window"
+        ? {
+            mod: "folio",
+            props: { mermaidViewer: true, windowKind: "window", seq: Date.now() },
+            kind: "window",
+            key: "folio-mermaid-window",
+            width: 960,
+            height: 640,
+          }
+        : {
+            mod: "folio",
+            props: { mermaidViewer: true, windowKind: "dialog", seq: Date.now() },
+            kind: "dialog",
+            width: 0.92,
+            height: 0.88,
+          };
+
+    try {
+      activeMermaidViewerState.overlayId = openOverlay(spec) || "";
+    } catch {}
+  }
+
+  centerViewerOnLayout(laidOut) {
+    if (!laidOut?.ok || this.viewerVpW <= 0 || this.viewerVpH <= 0) {
+      this.viewerPanX = 24;
+      this.viewerPanY = 24;
+      return;
+    }
+    this.viewerPanX =
+      laidOut.width <= this.viewerVpW - 40
+        ? Math.round((this.viewerVpW - laidOut.width) / 2)
+        : 24;
+    this.viewerPanY =
+      laidOut.height <= this.viewerVpH - 40
+        ? Math.round((this.viewerVpH - laidOut.height) / 2)
+        : 24;
+  }
+
+  zoomViewerAround(nextZoomRaw, anchorX, anchorY) {
+    const clampZoom = (z) => Math.max(0.35, Math.min(2.8, Math.round(z * 100) / 100));
+    const oldZoom = this.viewerZoom;
+    const nextZoom = clampZoom(nextZoomRaw);
+    if (nextZoom === oldZoom) return false;
+    const ax = Number.isFinite(anchorX) && anchorX > 0 ? anchorX : (this.viewerVpW || 800) / 2;
+    const ay = Number.isFinite(anchorY) && anchorY > 0 ? anchorY : (this.viewerVpH || 520) / 2;
+    const ratio = nextZoom / oldZoom;
+    this.viewerPanX = Math.round(ax - (ax - this.viewerPanX) * ratio);
+    this.viewerPanY = Math.round(ay - (ay - this.viewerPanY) * ratio);
+    this.viewerZoom = nextZoom;
+    return true;
+  }
+
+  renderMermaidViewer(t, L, monoFont, ov) {
+    const st = activeMermaidViewerState;
+    const diagrams = st?.diagrams || [];
+    const safeIdx = Math.max(0, Math.min(diagrams.length - 1, this.viewerIdx));
+    const currentDiag = diagrams[safeIdx] || null;
+    const currentKind = props()?.windowKind === "window" ? "window" : "dialog";
+    const parsed = currentDiag ? this.getCachedMermaid(currentDiag.code) : { ok: false };
+    const showDiagram = this.viewerTab === "preview" && parsed.ok;
+    const laidOut = showDiagram ? layoutMermaid(parsed, this.viewerZoom) : null;
+    const zoomPct = `${Math.round(this.viewerZoom * 100)}%`;
+    const copyKey = `mmd-viewer-copy-${safeIdx}`;
+    const isCopied = this.copiedKey === copyKey;
+    const doneTint = withAlpha(t.done, "28", t.selected);
+
+    const switchDiagramIdx = (nextIdx, cx2) => {
+      this.viewerIdx = nextIdx;
+      this.viewerDrag = null;
+      const nextDiag = diagrams[nextIdx];
+      const nextParsed = nextDiag ? this.getCachedMermaid(nextDiag.code) : null;
+      const nextLayout = nextParsed?.ok ? layoutMermaid(nextParsed, this.viewerZoom) : null;
+      if (this.viewerVpW > 0 && this.viewerVpH > 0) {
+        this.viewerNeedsCenter = false;
+        this.centerViewerOnLayout(nextLayout);
+      } else {
+        this.viewerNeedsCenter = true;
+      }
+      cx2.notify();
+    };
+
+    const resetViewAndCenter = (cx2) => {
+      this.viewerZoom = 1.0;
+      this.viewerDrag = null;
+      const baseLayout = parsed?.ok ? layoutMermaid(parsed, 1.0) : null;
+      if (this.viewerVpW > 0 && this.viewerVpH > 0) {
+        this.viewerNeedsCenter = false;
+        this.centerViewerOnLayout(baseLayout);
+      } else {
+        this.viewerNeedsCenter = true;
+      }
+      cx2.notify();
+    };
+
+    return v_flex()
+      .id("folio-mermaid-viewer-root")
+      .size_full()
+      .min_h(0)
+      .bg(t.canvas ?? t.background)
+      .text_color(t.foreground)
+      .when(currentKind === "window", (el) =>
+        el.rounded(10).border(1).border_color(t.border).overflow_hidden()
+      )
+      .track_focus(this.handle)
+      .on_key_down((e, cx2) => {
+        if (e.key === "escape") {
+          if (ov) closeOverlay(ov);
+          return;
+        }
+        if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.platform) {
+          if (e.key === "+" || e.key === "=") {
+            if (this.zoomViewerAround(this.viewerZoom + 0.15)) cx2.notify();
+            return;
+          }
+          if (e.key === "-" || e.key === "_") {
+            if (this.zoomViewerAround(this.viewerZoom - 0.15)) cx2.notify();
+            return;
+          }
+          if (e.key === "0") {
+            resetViewAndCenter(cx2);
+            return;
+          }
+          if (e.key === "left" || e.key === "a") {
+            this.viewerPanX += 48;
+            cx2.notify();
+            return;
+          }
+          if (e.key === "right" || e.key === "d") {
+            this.viewerPanX -= 48;
+            cx2.notify();
+            return;
+          }
+          if (e.key === "up" || e.key === "w") {
+            this.viewerPanY += 48;
+            cx2.notify();
+            return;
+          }
+          if (e.key === "down" || e.key === "s") {
+            this.viewerPanY -= 48;
+            cx2.notify();
+            return;
+          }
+          if (e.key === "[" && safeIdx > 0) {
+            switchDiagramIdx(safeIdx - 1, cx2);
+            return;
+          }
+          if (e.key === "]" && safeIdx + 1 < diagrams.length) {
+            switchDiagramIdx(safeIdx + 1, cx2);
+            return;
+          }
+        }
+      })
+      .child(
+        h_flex()
+          .h(42)
+          .px(12)
+          .gap(8)
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .bg(t.chrome)
+          .border_b(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .gap(7)
+              .items_center()
+              .child(div().text_size(13).font_semibold().child(L.mmdViewerTitle))
+              .when(Boolean(currentDiag), (el) =>
+                el.child(
+                  div()
+                    .px(6)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.hover)
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child(`#${currentDiag.index}`)
+                )
+              )
+              .when(diagrams.length > 1, (el) =>
+                el
+                  .child(
+                    safeIdx > 0
+                      ? this.pill(t, "mmd-prev", "◀", false, (_e, cx2) => switchDiagramIdx(safeIdx - 1, cx2))
+                      : h_flex().h(25).px(6).items_center().text_size(12).text_color(t.dim).child("◀")
+                  )
+                  .child(
+                    div()
+                      .px(3)
+                      .text_size(11.5)
+                      .text_color(t.muted)
+                      .child(`${safeIdx + 1}/${diagrams.length}`)
+                  )
+                  .child(
+                    safeIdx + 1 < diagrams.length
+                      ? this.pill(t, "mmd-next", "▶", false, (_e, cx2) => switchDiagramIdx(safeIdx + 1, cx2))
+                      : h_flex().h(25).px(6).items_center().text_size(12).text_color(t.dim).child("▶")
+                  )
+              )
+          )
+          .child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .when(parsed.ok, (el) =>
+                el
+                  .child(
+                    this.pill(t, "mmd-v-tab-preview", L.mmdPreview, this.viewerTab === "preview", (_e, cx2) => {
+                      this.viewerTab = "preview";
+                      cx2.notify();
+                    })
+                  )
+                  .child(
+                    this.pill(t, "mmd-v-tab-code", L.mmdCode, this.viewerTab === "code", (_e, cx2) => {
+                      this.viewerTab = "code";
+                      cx2.notify();
+                    })
+                  )
+              )
+              .when(showDiagram, (el) =>
+                el
+                  .child(div().w(6))
+                  .child(
+                    this.pill(t, "mmd-zoom-out", "−", false, (_e, cx2) => {
+                      if (this.zoomViewerAround(this.viewerZoom - 0.15)) cx2.notify();
+                    })
+                  )
+                  .child(
+                    this.pill(t, "mmd-zoom-reset", zoomPct, this.viewerZoom !== 1.0, (_e, cx2) => {
+                      resetViewAndCenter(cx2);
+                    })
+                  )
+                  .child(
+                    this.pill(t, "mmd-zoom-in", "+", false, (_e, cx2) => {
+                      if (this.zoomViewerAround(this.viewerZoom + 0.15)) cx2.notify();
+                    })
+                  )
+                  .child(
+                    this.pill(t, "mmd-pan-center", L.mmdCenter, false, (_e, cx2) => {
+                      this.centerViewerOnLayout(laidOut);
+                      cx2.notify();
+                    })
+                  )
+              )
+          )
+          .child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .child(
+                this.pill(
+                  t,
+                  "mmd-switch-win-kind",
+                  currentKind === "window" ? L.mmdLargeWin : L.mmdFloatWin,
+                  false,
+                  () => {
+                    const nextKind = currentKind === "window" ? "dialog" : "window";
+                    if (activeMermaidViewerState) {
+                      activeMermaidViewerState.windowKind = nextKind;
+                      activeMermaidViewerState.activeIdx = safeIdx;
+                      activeMermaidViewerState.savedZoom = this.viewerZoom;
+                      activeMermaidViewerState.savedTab = this.viewerTab;
+                      activeMermaidViewerState.savedPanX = undefined;
+                      activeMermaidViewerState.savedPanY = undefined;
+                    }
+                    if (ov) closeOverlay(ov);
+                    const nextSpec =
+                      nextKind === "window"
+                        ? {
+                            mod: "folio",
+                            props: { mermaidViewer: true, windowKind: "window", seq: Date.now() },
+                            kind: "window",
+                            key: "folio-mermaid-window",
+                            width: 960,
+                            height: 640,
+                          }
+                        : {
+                            mod: "folio",
+                            props: { mermaidViewer: true, windowKind: "dialog", seq: Date.now() },
+                            kind: "dialog",
+                            width: 0.92,
+                            height: 0.88,
+                          };
+                    try {
+                      const nid = openOverlay(nextSpec) || "";
+                      if (activeMermaidViewerState) activeMermaidViewerState.overlayId = nid;
+                    } catch {}
+                  }
+                )
+              )
+              .when(Boolean(currentDiag), (el) =>
+                el.child(
+                  h_flex()
+                    .id("mmd-viewer-copy")
+                    .h(25)
+                    .px(10)
+                    .rounded(6)
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(11.5)
+                    .bg(isCopied ? doneTint : t.hover)
+                    .text_color(isCopied ? t.done : t.foreground)
+                    .hover((s) => s.bg(t.selected))
+                    .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                    .on_click((_e, cx2) => this.copyText(cx2, copyKey, currentDiag.code))
+                    .child(isCopied ? L.copied : L.copy)
+                )
+              )
+              .child(
+                this.pill(t, "mmd-viewer-close", "✕", false, () => {
+                  if (ov) closeOverlay(ov);
+                })
+              )
+          )
+      )
+      .when(showDiagram, (rootEl) =>
+        rootEl.child(
+          div()
+            .id("folio-mermaid-viewer-canvas")
+            .relative()
+            .flex_1()
+            .min_h(0)
+            .overflow_hidden()
+            .when(!this.viewerDrag, (el) => el.cursor_grab())
+            .when(Boolean(this.viewerDrag), (el) => el.cursor_grabbing())
+            .on_size_change((sz, cx2) => {
+              const appZoom = Math.max(0.25, Number(settings()?.zoom) || 1);
+              this.viewerVpW = Math.round(sz.width / appZoom);
+              this.viewerVpH = Math.round(sz.height / appZoom);
+              if (this.viewerNeedsCenter && this.viewerVpW > 0 && this.viewerVpH > 0) {
+                this.viewerNeedsCenter = false;
+                this.centerViewerOnLayout(laidOut);
+                cx2.notify();
+              }
+            })
+            .on_mouse_down("left", (e, cx2) => {
+              cx2.stop_propagation();
+              this.handle.focus();
+              this.viewerDrag = {
+                startMouseX: e.position.x,
+                startMouseY: e.position.y,
+                startPanX: this.viewerPanX,
+                startPanY: this.viewerPanY,
+              };
+              cx2.notify();
+            })
+            .on_window_mouse_move((e, cx2) => {
+              if (!this.viewerDrag) return;
+              if (e.pressed_button !== "left") {
+                this.viewerDrag = null;
+                cx2.notify();
+                return;
+              }
+              const appZoom = Math.max(0.25, Number(settings()?.zoom) || 1);
+              const dx = (e.position.x - this.viewerDrag.startMouseX) / appZoom;
+              const dy = (e.position.y - this.viewerDrag.startMouseY) / appZoom;
+              const nx = Math.round(this.viewerDrag.startPanX + dx);
+              const ny = Math.round(this.viewerDrag.startPanY + dy);
+              if (nx !== this.viewerPanX || ny !== this.viewerPanY) {
+                this.viewerPanX = nx;
+                this.viewerPanY = ny;
+                cx2.notify();
+              }
+            })
+            .on_window_mouse_up("left", (_e, cx2) => {
+              if (this.viewerDrag) {
+                this.viewerDrag = null;
+                cx2.notify();
+              }
+            })
+            .on_pinch((e, cx2) => {
+              if (Number.isFinite(e.delta) && e.delta !== 0) {
+                const appZoom = Math.max(0.25, Number(settings()?.zoom) || 1);
+                const ax = e.local_position ? e.local_position.x / appZoom : undefined;
+                const ay = e.local_position ? e.local_position.y / appZoom : undefined;
+                if (this.zoomViewerAround(this.viewerZoom * (1 + e.delta), ax, ay)) {
+                  cx2.notify();
+                }
+              }
+            })
+            .on_scroll_wheel((e, cx2) => {
+              cx2.stop_propagation();
+              const appZoom = Math.max(0.25, Number(settings()?.zoom) || 1);
+              if (e.modifiers?.control || e.modifiers?.platform) {
+                const dy = Number(e.delta?.y ?? e.delta_lines?.y ?? 0);
+                if (dy !== 0) {
+                  const ax = e.local_position ? e.local_position.x / appZoom : undefined;
+                  const ay = e.local_position ? e.local_position.y / appZoom : undefined;
+                  if (this.zoomViewerAround(this.viewerZoom + (dy > 0 ? 0.15 : -0.15), ax, ay)) {
+                    cx2.notify();
+                  }
+                }
+                return;
+              }
+              const dx = e.delta_lines
+                ? Number(e.delta_lines.x || 0) * 38
+                : Number(e.delta?.x || 0) / appZoom;
+              const dy = e.delta_lines
+                ? Number(e.delta_lines.y || 0) * 38
+                : Number(e.delta?.y || 0) / appZoom;
+              if (e.modifiers?.shift && dx === 0 && dy !== 0) {
+                this.viewerPanX = Math.round(this.viewerPanX + dy);
+                cx2.notify();
+              } else if (dx !== 0 || dy !== 0) {
+                this.viewerPanX = Math.round(this.viewerPanX + dx);
+                this.viewerPanY = Math.round(this.viewerPanY + dy);
+                cx2.notify();
+              }
+            })
+            .when(Boolean(laidOut?.ok), (el) =>
+              el.child(
+                div()
+                  .absolute()
+                  .left(this.viewerPanX)
+                  .top(this.viewerPanY)
+                  .child(renderMermaidDiagram(laidOut, t, `viewer-${safeIdx}`))
+              )
+            )
+        )
+      )
+      .when(!showDiagram, (rootEl) =>
+        rootEl.child(
+          div()
+            .id("folio-mermaid-viewer-code")
+            .flex_1()
+            .min_h(0)
+            .overflow_scrollbar()
+            .p(20)
+            .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+            .when(Boolean(currentDiag), (el) =>
+              el.child(
+                v_flex()
+                  .w_full()
+                  .p(14)
+                  .gap(2)
+                  .rounded(8)
+                  .border(1)
+                  .border_color(t.border)
+                  .bg(t.background)
+                  .font_family(monoFont)
+                  .text_size(12.8)
+                  .text_color(t.foreground)
+                  .children(
+                    currentDiag.code.split("\n").slice(0, MAX_CODE_CARD_LINES).map((line) =>
+                      div()
+                        .whitespace_nowrap()
+                        .child(line.length > 0 ? line.replace(/\t/g, "    ") : " ")
+                    )
+                  )
+              )
+            )
+        )
+      )
+      .child(
+        h_flex()
+          .h(26)
+          .px(14)
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .bg(t.chrome)
+          .border_t(1)
+          .border_color(t.border)
+          .text_size(11)
+          .text_color(t.dim)
+          .child(L.mmdViewerHint)
+          .child(div().child(st?.sourceLabel || ""))
+      );
+  }
+
+  // Bounded pure plain-text WYSIWYG code card (with native Mermaid diagram preview & toggle):
   // - Never creates more than `lineLimit` GPUI elements or renders >4,000 chars per line
   // - Primary Copy button ALWAYS copies the exact displayed string (`shownCode`)
   // - If truncated by UI safety caps, shows an explicit warning banner and a separate `Copy all` button
-  renderCodeCard(t, seg, turnKey, monoFont, lineLimit) {
+  renderCodeCard(t, seg, turnKey, monoFont, lineLimit, allMermaidSegs = []) {
     const L = this.L();
     const keyMain = `${turnKey}-code-${seg.index}`;
     const keyFull = `${turnKey}-full-${seg.index}`;
@@ -4040,8 +4609,20 @@ export default class FolioReader extends View {
     const hasContinuation = !isCardTruncated && /\\\s*\n|`\s*\n/.test(shownCode);
     const doneTint = withAlpha(t.done, "28", t.selected);
 
+    const isMmd = isMermaidLang(seg.lang);
+    const parsedMmd = isMmd && !isFolded ? this.getCachedMermaid(cleanCode) : null;
+    const canPreviewMmd = Boolean(parsedMmd?.ok);
+    const cardViewMode = canPreviewMmd
+      ? this.mermaidCardMode.get(keyMain) || "preview"
+      : "code";
+    const showingMmdPreview = canPreviewMmd && cardViewMode === "preview";
+    const inlineMmdLayout = showingMmdPreview ? layoutMermaid(parsedMmd, 1.0) : null;
+    const inlineCanvasH = inlineMmdLayout?.ok
+      ? Math.min(380, Math.max(110, inlineMmdLayout.height + 24))
+      : 200;
+
     return {
-      usedLines,
+      usedLines: showingMmdPreview ? Math.min(usedLines || 1, 10) : usedLines,
       shownCode,
       element: v_flex()
         .id(`card-${keyMain}`)
@@ -4088,7 +4669,71 @@ export default class FolioReader extends View {
               h_flex()
                 .gap(6)
                 .items_center()
-                .when(hasContinuation, (el) =>
+                .when(canPreviewMmd, (el) =>
+                  el
+                    .child(
+                      h_flex()
+                        .gap(2)
+                        .p(2)
+                        .rounded(6)
+                        .bg(t.background)
+                        .border(1)
+                        .border_color(t.border)
+                        .child(
+                          h_flex()
+                            .id(`btn-mmd-prev-${keyMain}`)
+                            .h(19)
+                            .px(7)
+                            .rounded(4)
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(11)
+                            .when(showingMmdPreview, (b) => b.bg(t.selected).text_color(t.foreground).font_medium())
+                            .when(!showingMmdPreview, (b) => b.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+                            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                            .on_click((_e, cx) => {
+                              this.mermaidCardMode.set(keyMain, "preview");
+                              cx.notify();
+                            })
+                            .child(L.mmdPreview)
+                        )
+                        .child(
+                          h_flex()
+                            .id(`btn-mmd-code-${keyMain}`)
+                            .h(19)
+                            .px(7)
+                            .rounded(4)
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(11)
+                            .when(!showingMmdPreview, (b) => b.bg(t.selected).text_color(t.foreground).font_medium())
+                            .when(showingMmdPreview, (b) => b.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+                            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                            .on_click((_e, cx) => {
+                              this.mermaidCardMode.set(keyMain, "code");
+                              cx.notify();
+                            })
+                            .child(L.mmdCode)
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .id(`btn-mmd-expand-${keyMain}`)
+                        .h(23)
+                        .px(8)
+                        .rounded(5)
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(11.5)
+                        .bg(t.hover)
+                        .text_color(t.accent)
+                        .hover((s) => s.bg(t.selected))
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                        .on_click(() => this.openMermaidViewer(seg.index, allMermaidSegs, "dialog"))
+                        .child(L.mmdExpand)
+                    )
+                )
+                .when(!showingMmdPreview && hasContinuation, (el) =>
                   el.child(
                     h_flex()
                       .id(`btn-one-${keyMain}`)
@@ -4158,7 +4803,85 @@ export default class FolioReader extends View {
                 )
             )
         )
-        .when(!isFolded, (el) =>
+        .when(showingMmdPreview && Boolean(inlineMmdLayout?.ok), (el) => {
+          const inlinePan = this.inlineMmdPan.get(keyMain) || { x: 12, y: 12 };
+          const isInlineDragging = this.inlineMmdDrag?.key === keyMain;
+          return el.child(
+            div()
+              .id(`mmd-body-${keyMain}`)
+              .relative()
+              .w_full()
+              .h(inlineCanvasH)
+              .overflow_hidden()
+              .bg(t.canvas ?? t.background)
+              .when(!isInlineDragging, (b) => b.cursor_grab())
+              .when(isInlineDragging, (b) => b.cursor_grabbing())
+              .on_mouse_down("left", (e, cx) => {
+                cx.stop_propagation();
+                this.inlineLastDragMoved = false;
+                this.inlineMmdDrag = {
+                  key: keyMain,
+                  startMouseX: e.position.x,
+                  startMouseY: e.position.y,
+                  startPanX: inlinePan.x,
+                  startPanY: inlinePan.y,
+                };
+                cx.notify();
+              })
+              .on_window_mouse_move((e, cx) => {
+                if (!this.inlineMmdDrag || this.inlineMmdDrag.key !== keyMain) return;
+                if (e.pressed_button !== "left") {
+                  this.inlineMmdDrag = null;
+                  cx.notify();
+                  return;
+                }
+                const appZoom = Math.max(0.25, Number(settings()?.zoom) || 1);
+                const dx = (e.position.x - this.inlineMmdDrag.startMouseX) / appZoom;
+                const dy = (e.position.y - this.inlineMmdDrag.startMouseY) / appZoom;
+                if (Math.hypot(dx, dy) > 4) {
+                  this.inlineLastDragMoved = true;
+                }
+                const nx = Math.round(this.inlineMmdDrag.startPanX + dx);
+                const ny = Math.round(this.inlineMmdDrag.startPanY + dy);
+                if (nx !== inlinePan.x || ny !== inlinePan.y) {
+                  this.inlineMmdPan.set(keyMain, { x: nx, y: ny });
+                  cx.notify();
+                }
+              })
+              .on_window_mouse_up("left", (_e, cx) => {
+                if (this.inlineMmdDrag?.key === keyMain) {
+                  this.inlineMmdDrag = null;
+                  cx.notify();
+                }
+              })
+              .on_click((e) => {
+                if (e.click_count >= 2 && !this.inlineLastDragMoved) {
+                  this.openMermaidViewer(seg.index, allMermaidSegs, "dialog");
+                }
+              })
+              .child(
+                div()
+                  .absolute()
+                  .left(inlinePan.x)
+                  .top(inlinePan.y)
+                  .child(renderMermaidDiagram(inlineMmdLayout, t, keyMain))
+              )
+          );
+        })
+        .when(isMmd && !canPreviewMmd && !isFolded, (el) =>
+          el.child(
+            div()
+              .px(12)
+              .py(5)
+              .bg(t.hover)
+              .border_b(1)
+              .border_color(t.border)
+              .text_size(11)
+              .text_color(t.dim)
+              .child(L.mmdUnsupported)
+          )
+        )
+        .when(!showingMmdPreview && !isFolded, (el) =>
           el.child(
             v_flex()
               .id(`code-body-${keyMain}`)
@@ -4208,9 +4931,13 @@ export default class FolioReader extends View {
     const ov = props()?.overlay;
     const isOverlay = Boolean(ov);
 
+    if (props()?.mermaidViewer) {
+      return this.renderMermaidViewer(t, L, monoFont, ov);
+    }
+
     let liveAgentKind = "";
     let liveTarget = null;
-    if (!checking() && !this.closed && window()?.visible !== false) {
+    if (!checking() && !this.closed && herdrWindow()?.visible !== false) {
       if (!this.procWatchRunning) {
         this.ensureProcessWatch(cx);
       }
@@ -4260,6 +4987,7 @@ export default class FolioReader extends View {
         : splitMarkdown(current.text, L.truncatedNotice, turnWasTruncated)
       : [];
     const codeSegments = segments.filter((s) => s.kind === "code");
+    const mermaidSegments = codeSegments.filter((s) => isMermaidLang(s.lang));
     const visibleSegments = this.mode === "codes" ? codeSegments : segments;
 
     // Strict 800-line total budget across all rendered code cards (never exceeds MAX_TOTAL_CODE_LINES)
@@ -4267,7 +4995,7 @@ export default class FolioReader extends View {
     const hotkeyShownCodes = new Map();
     const renderedSegmentNodes = visibleSegments.map((seg, idx) => {
       if (seg.kind === "code") {
-        const built = this.renderCodeCard(t, seg, turnKey, monoFont, remainingLines);
+        const built = this.renderCodeCard(t, seg, turnKey, monoFont, remainingLines, mermaidSegments);
         remainingLines = Math.max(0, remainingLines - built.usedLines);
         if (built.usedLines > 0) {
           hotkeyShownCodes.set(seg.index, built.shownCode);

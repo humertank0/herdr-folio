@@ -13,9 +13,9 @@ Folio is an Obsidian-style Markdown and code-block reader for the Herdr desktop 
   - Right: chronological turn stepper (`◀`, `10/10 · HH:MM` clickable to jump back to latest when viewing older turns, `▶` with dimmed boundary states), **Copy MD** (`复制全文`), compact refresh (`↻`), and—when shown as an overlay—**◫ Split** and **✕**.
 - **Reading body (`canvas` background, 18px horizontal / 14px vertical padding, 12px gap, vertical scrollbar):**
   - Prose paragraphs, headings, lists, blockquotes, and tables render continuously as selectable theme-aware Markdown blocks (`raw_html(false)`, `text_color(t.foreground)`), never fragmented on blank lines.
-  - Each fenced code block (including CommonMark variable-length fences and list-indented fences with leading fence indentation stripped) renders inside a rounded 8px card (`background` fill, 1px `border`, turning `done` green on copy) with a 32px `surface` header strip (`#1`..`#N` accent shortcut badge, uppercase language name, line count on the left, and **Copy** / **Copy 1-line** on the right) and a **pure plain-text monospace code body** (`overflow_x_scrollbar()` + `whitespace_nowrap()`), guaranteeing 100% WYSIWYG parity between what is displayed and what **Copy** writes to the clipboard (immune to nested Markdown fences and `mermaid` renderer crashes).
+  - Each fenced code block (including CommonMark variable-length fences and list-indented fences with leading fence indentation stripped) renders inside a rounded 8px card (`background` fill, 1px `border`, turning `done` green on copy) with a 32px `surface` header strip (`#1`..`#N` accent shortcut badge, uppercase language name, line count on the left, and **Copy** / **Copy 1-line** on the right) and a **pure plain-text monospace code body** (`overflow_x_scrollbar()` + `whitespace_nowrap()`), guaranteeing 100% WYSIWYG parity between what is displayed and what **Copy** writes to the clipboard. For `mermaid` / `mmd` blocks (`flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`), the card renders an offline native GPU vector diagram (`PathBuilder` curves + theme-aware nodes + 2D drag-to-pan) with a header **Preview / Code** toggle and an **↗ Expand** button that opens a zoomable `92%×88%` 2D canvas dialog or draggable independent floating window (`📌 Float window`), automatically falling back to source view for unsupported Mermaid types.
   - When focused on a non-agent terminal or an unmatched folder, the error card offers an on-demand **Read & clean terminal screen** button (automatically exiting back to session mode when switching to a supported agent pane).
-- **Footer bar (26px, `chrome` background, 11px `dim` text):** Keyboard shortcut hint on the left; total code-block count, clickable version badge (`v0.2.1`, triggers an anonymous read-only update check on click), and clickable **中文 / EN** language toggle on the right.
+- **Footer bar (26px, `chrome` background, 11px `dim` text):** Keyboard shortcut hint on the left; total code-block count, clickable version badge (`v0.3.0`, triggers an anonymous read-only update check on click), and clickable **中文 / EN** language toggle on the right.
 
 ## How it behaves
 
@@ -34,9 +34,9 @@ Folio is an Obsidian-style Markdown and code-block reader for the Herdr desktop 
 ## Built from
 
 - `mods/folio/mod.json`: `"place": "none"`, `"focusable": true`, `"overlay": { "kind": "dialog", "width": 880, "height": 0.84 }`, and two command-palette entries (`mod.open` and `pane.split`).
-- `mods/folio/main.js`:
-  - Uses `View`, `div` from `gpui-kit` and `h_flex`, `v_flex`, `TextView.markdown` from `gpui-base`.
-  - Uses `agents`, `checking`, `closeOverlay`, `exec`, `focused`, `hc`, `machines`, `panes`, `props`, `run`, `settings`, `spaces`, `terminals`, `theme`, `window` from `herdr`.
+- `mods/folio/main.js` & `mods/folio/mermaid.js`:
+  - Uses `View`, `div`, `PathBuilder` from `gpui-kit` and `h_flex`, `v_flex`, `TextView.markdown` from `gpui-base`.
+  - Uses `agents`, `checking`, `closeOverlay`, `exec`, `focused`, `hc`, `machines`, `openOverlay`, `panes`, `props`, `run`, `settings`, `spaces`, `terminals`, `theme`, `window` from `herdr`.
   - Reads local and remote (`{ on: machine }`) agent JSONL transcripts (`~/.gemini/antigravity-cli/conversation_summaries.db` + `brain/*/.system_generated/logs/transcript_full.jsonl`, `~/.codex/sessions/**/*.jsonl`, `~/.claude/projects/*/*.jsonl`, `~/.pi/agent/sessions/**/*.jsonl`, `~/.omp/agent/sessions/**/*.jsonl`) via `exec` (`node` / `python3` / `python` fallback chain, always passing `--` to terminate runtime flag parsing).
   - Reads terminal fallback text via `hc(["read", "--lines", "90", terminal])` and writes copied text via `cx.write_to_clipboard(text)`.
 - `keys.json`: binds `"alt-\`": "mod.open:folio"` and `"ctrl-shift-y": "mod.open:folio"` under `"global"`.
