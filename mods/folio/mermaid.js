@@ -264,6 +264,7 @@ export function resolveFolioPalette(rawTheme = {}, options = {}) {
 
   const done = ensureContrast(t.done, cardBg, "#157347", "#3fb97c", 3.0);
   const doneTint = tintOver(done, cardBg, isLight ? 0.14 : 0.2);
+  const working = ensureContrast(t.working ?? t.ansi3, pageBg, "#9a6700", "#e5c07b", 2.8);
 
   const blocked = ensureContrast(t.blocked ?? t.ansi1, pageBg, "#c92a2a", "#f06565", 3.1);
   const nodeBg = isLight ? cardBg : surface;
@@ -299,6 +300,7 @@ export function resolveFolioPalette(rawTheme = {}, options = {}) {
     border,
     accent,
     done,
+    working,
     blocked,
     selection,
   ].join("|");
@@ -325,6 +327,7 @@ export function resolveFolioPalette(rawTheme = {}, options = {}) {
     accentTint,
     done,
     doneTint,
+    working,
     blocked,
     nodeBg,
     subgraphBg,

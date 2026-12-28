@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, TextView, set_theme } from "gpui-base";
+import { h_flex, v_flex, TextView, ScrollHandle, set_theme } from "gpui-base";
 import {
   agents,
   checking,
@@ -27,7 +27,7 @@ import {
   buildGpuiBaseThemeSpec,
 } from "./mermaid.js";
 
-export const FOLIO_VERSION = "0.3.1";
+export const FOLIO_VERSION = "0.3.2";
 export const FOLIO_REPO_URL = "https://github.com/humertank0/herdr-folio";
 
 export const MAX_TURN_CHARS = 80000;
@@ -70,8 +70,25 @@ export function normalizeAgentKind(app, programKey) {
 }
 
 let lastSplitSeedTerminal = "";
+let lastSplitSeedTab = "";
 let activeMermaidViewerState = null;
 let activeGpuiBaseThemeSig = "";
+const READING_STATE_CACHE = new Map();
+const MAX_READING_CACHE_ENTRIES = 24;
+
+function putReadingCache(key, snapshot) {
+  if (!key || !snapshot) return;
+  if (READING_STATE_CACHE.has(key)) READING_STATE_CACHE.delete(key);
+  READING_STATE_CACHE.set(key, snapshot);
+  while (READING_STATE_CACHE.size > MAX_READING_CACHE_ENTRIES) {
+    const oldest = READING_STATE_CACHE.keys().next().value;
+    READING_STATE_CACHE.delete(oldest);
+  }
+}
+
+export function clearReadingStateCache() {
+  READING_STATE_CACHE.clear();
+}
 
 export function resolvePaneAgentKind(pane, allAgents = [], allTerms = []) {
   if (!pane) return "";
@@ -89,6 +106,8 @@ export function resolvePaneAgentKind(pane, allAgents = [], allTerms = []) {
 export function selectTargetTerminal({
   isOverlay = false,
   ownPaneId = "",
+  lockedTabId = "",
+  seedTabId = "",
   focusedInfo = null,
   allPanes = [],
   allSpaces = [],
@@ -107,7 +126,24 @@ export function selectTargetTerminal({
 
   if (!isOverlay) {
     const ownPane = ownPaneId ? (panesList.find((p) => p.pane === ownPaneId) ?? null) : null;
-    const hostTabId = ownPane?.tab || focusedInfo?.tab || activeTab?.id || "";
+    const focusedFolioModTab =
+      panesList.find((p) => p.mod === "folio" && p.focused && p.tab)?.tab || "";
+    const singleFolioModTab = (() => {
+      const fp = panesList.filter((p) => p.mod === "folio" && p.tab);
+      const uniq = new Set(fp.map((p) => p.tab));
+      return uniq.size === 1 ? fp[0].tab : "";
+    })();
+
+    const hostTabId =
+      ownPane?.tab ||
+      lockedTabId ||
+      seedTabId ||
+      focusedFolioModTab ||
+      focusedInfo?.tab ||
+      activeTab?.id ||
+      singleFolioModTab ||
+      "";
+    const isHostTabActive = !hostTabId || !activeTab?.id || hostTabId === activeTab.id;
     const tabPanes = hostTabId
       ? panesList.filter((p) => p.tab === hostTabId && p.terminal)
       : panesList.filter((p) => p.terminal);
@@ -117,7 +153,12 @@ export function selectTargetTerminal({
       : null;
 
     if (focusedInTab && resolvePaneAgentKind(focusedInTab, agentsList, termsList)) {
-      return { targetPane: focusedInTab, anchoredTerminal: focusedInTab.terminal };
+      return {
+        targetPane: focusedInTab,
+        anchoredTerminal: focusedInTab.terminal,
+        hostTabId,
+        isHostTabActive,
+      };
     }
 
     const anchorAddr = prevAnchoredTerminal || seedTerminal || "";
@@ -125,18 +166,30 @@ export function selectTargetTerminal({
       ? (tabPanes.find((p) => p.terminal === anchorAddr) ?? null)
       : null;
     if (anchoredPane && resolvePaneAgentKind(anchoredPane, agentsList, termsList)) {
-      return { targetPane: anchoredPane, anchoredTerminal: anchoredPane.terminal };
+      return {
+        targetPane: anchoredPane,
+        anchoredTerminal: anchoredPane.terminal,
+        hostTabId,
+        isHostTabActive,
+      };
     }
 
     const firstAgentPane =
       tabPanes.find((p) => Boolean(resolvePaneAgentKind(p, agentsList, termsList))) ?? null;
     if (firstAgentPane) {
-      return { targetPane: firstAgentPane, anchoredTerminal: firstAgentPane.terminal };
+      return {
+        targetPane: firstAgentPane,
+        anchoredTerminal: firstAgentPane.terminal,
+        hostTabId,
+        isHostTabActive,
+      };
     }
 
     return {
       targetPane: focusedInTab ?? tabPanes[0] ?? null,
       anchoredTerminal: "",
+      hostTabId,
+      isHostTabActive,
     };
   }
 
@@ -165,6 +218,8 @@ export function selectTargetTerminal({
   return {
     targetPane,
     anchoredTerminal: kind && targetPane?.terminal ? targetPane.terminal : prevAnchoredTerminal || "",
+    hostTabId: targetPane?.tab || focusedInfo?.tab || activeTab?.id || "",
+    isHostTabActive: true,
   };
 }
 
@@ -878,6 +933,14 @@ const I18N = {
     mmdCenter: "Center",
     mmdViewerTitle: "Folio · Mermaid",
     mmdViewerHint: "Drag canvas or scroll to pan · Ctrl + wheel or − / + to zoom · 0 resets · Esc closes",
+    statusWorking: "Generating…",
+    statusWorkingTip: "Agent is generating a reply in the terminal; updates automatically when saved",
+    statusBlocked: "Awaiting input",
+    statusBlockedTip: "Agent is waiting for confirmation or input in the terminal",
+    newReplyTag: "New ↑",
+    prevTurnTip: "Older reply ([)",
+    nextTurnTip: "Newer reply (])",
+    jumpLatestTip: "Jump to latest reply",
   },
   zh: {
     title: "Folio",
@@ -932,6 +995,14 @@ const I18N = {
     mmdCenter: "居中",
     mmdViewerTitle: "Folio · 流程图预览",
     mmdViewerHint: "按住左键拖动画布或滚轮平移 · Ctrl + 滚轮或 − / + 缩放 · 0 重置 · Esc 关闭",
+    statusWorking: "生成中…",
+    statusWorkingTip: "左侧终端正在生成新回复，落盘后自动同步",
+    statusBlocked: "等待确认",
+    statusBlockedTip: "左侧终端正在等待确认权限或输入",
+    newReplyTag: "新回复 ↑",
+    prevTurnTip: "上一条回复 ([)",
+    nextTurnTip: "下一条回复 (])",
+    jumpLatestTip: "回到最新一条回复",
   },
 };
 
@@ -3117,6 +3188,161 @@ export function splitMarkdown(md, truncatedNotice = "", preTruncated = false) {
   return segments;
 }
 
+export function extractLinkReferenceDefs(segments) {
+  const defs = [];
+  const seen = new Set();
+  const defRe = /^ {0,3}\[([^\]\n]+)\]:[ \t]*\S+.*$/;
+  for (const seg of segments || []) {
+    if (!seg || seg.kind !== "md" || typeof seg.text !== "string") continue;
+    for (const line of seg.text.split("\n")) {
+      const m = defRe.exec(line);
+      if (m) {
+        const key = m[1].trim().toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          defs.push(line.trim());
+        }
+      }
+    }
+  }
+  return defs.join("\n");
+}
+
+export function chunkProseForScroll(mdText, linkRefFooter = "") {
+  const clean = typeof mdText === "string" ? mdText.trim() : "";
+  if (!clean) return [];
+  if (clean.length < 320) return [clean];
+
+  const lines = clean.split("\n");
+  const chunks = [];
+  let buf = [];
+  let bufChars = 0;
+
+  const flush = () => {
+    let txt = buf.join("\n").trim();
+    buf = [];
+    bufChars = 0;
+    if (!txt) return;
+    if (linkRefFooter && txt.includes("]") && !txt.includes(linkRefFooter)) {
+      txt = `${txt}\n\n${linkRefFooter}`;
+    }
+    chunks.push(txt);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isTopHeading = /^ {0,3}#{1,6}[ \t]+\S/.test(line);
+    const isThematicBreak =
+      i > 0 &&
+      lines[i - 1].trim() === "" &&
+      /^ {0,3}(?:-\s*-\s*-[- \t]*|\*\s*\*\s*\*[* \t]*)$/.test(line);
+
+    if ((isTopHeading || isThematicBreak) && bufChars >= 220 && chunks.length < 48) {
+      flush();
+    }
+    buf.push(line);
+    bufChars += line.length + 1;
+  }
+  flush();
+  return chunks.length > 0 ? chunks : [clean];
+}
+
+export function pickRestoreChildIndex(childHeights, targetScrollY, viewportH, padTop = 14, gap = 12) {
+  const count = Array.isArray(childHeights) ? childHeights.length : 0;
+  if (count <= 1 || !(Number(targetScrollY) > 36)) return -1;
+
+  const vH = Number(viewportH) > 40 ? Number(viewportH) : 480;
+  const fallbackH = 140;
+  let cursorY = padTop;
+  const botYs = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const h = Number(childHeights[i]) > 4 ? Number(childHeights[i]) : fallbackH;
+    cursorY += h;
+    botYs[i] = cursorY;
+    if (i + 1 < count) cursorY += gap;
+  }
+  const totalH = cursorY + padTop;
+  if (targetScrollY + vH >= totalH - 24) {
+    return count - 1;
+  }
+
+  // ScrollHandle.scroll_to_item(idx) from offset 0 scrolls downward just enough so child[idx]'s
+  // bottom edge enters the bottom of the viewport, setting offset.y ≈ botYs[idx] - vH.
+  const wantBottom = targetScrollY + vH;
+  let bestIdx = 1;
+  let bestDist = Infinity;
+  for (let i = 1; i < count; i++) {
+    const dist = Math.abs(botYs[i] - wantBottom);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+export function reconcileTurnsOnRefresh({
+  prevTurns = [],
+  nextTurns = [],
+  prevTurnIdx = 0,
+  manual = false,
+  isScrolledDown = false,
+  prevHasUnread = false,
+} = {}) {
+  const nextLen = Array.isArray(nextTurns) ? nextTurns.length : 0;
+  if (nextLen === 0) {
+    return { turnIdx: 0, hasUnreadLatest: false, resetScrollToTop: false };
+  }
+  if (manual) {
+    return {
+      turnIdx: 0,
+      hasUnreadLatest: false,
+      resetScrollToTop: prevTurnIdx > 0,
+    };
+  }
+  const prevLen = Array.isArray(prevTurns) ? prevTurns.length : 0;
+  if (prevLen === 0) {
+    return {
+      turnIdx: Math.min(Math.max(0, prevTurnIdx), nextLen - 1),
+      hasUnreadLatest: false,
+      resetScrollToTop: false,
+    };
+  }
+
+  const prevHead = prevTurns[0];
+  const nextHead = nextTurns[0];
+  const headSamePrefix =
+    prevHead?.time === nextHead?.time &&
+    String(prevHead?.text || "").slice(0, 64) === String(nextHead?.text || "").slice(0, 64);
+  const headTrulyNew =
+    !headSamePrefix && String(prevHead?.text || "") !== String(nextHead?.text || "");
+
+  const safePrevIdx = Math.min(Math.max(0, prevTurnIdx), prevLen - 1);
+  const holdingPosition = safePrevIdx > 0 || Boolean(isScrolledDown);
+  if (!holdingPosition) {
+    return { turnIdx: 0, hasUnreadLatest: false, resetScrollToTop: false };
+  }
+
+  const targetTurn = prevTurns[safePrevIdx];
+  const targetPrefix = String(targetTurn?.text || "").slice(0, 64);
+  let keepIdx = nextTurns.findIndex(
+    (item) =>
+      item?.time === targetTurn?.time && String(item?.text || "").slice(0, 64) === targetPrefix
+  );
+  if (keepIdx < 0 && targetPrefix) {
+    keepIdx = nextTurns.findIndex(
+      (item) => String(item?.text || "").slice(0, 64) === targetPrefix
+    );
+  }
+  const nextIdx = keepIdx >= 0 ? keepIdx : Math.min(safePrevIdx, nextLen - 1);
+  const hasUnreadLatest = nextIdx > 0 && (Boolean(prevHasUnread) || headTrulyNew);
+  return {
+    turnIdx: nextIdx,
+    hasUnreadLatest,
+    resetScrollToTop: false,
+  };
+}
+
 export function planCodeCardPreview(rawCode, lineLimit, rawTruncated = false) {
   const cleanCode = sanitizeText(rawCode).replace(/\s+$/, "");
   const allLines = cleanCode ? cleanCode.split("\n") : [];
@@ -3220,6 +3446,15 @@ export function extractLatestTagFromLsRemote(stdout) {
   return pickNewestVersion(tags);
 }
 
+function shortTurnHash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
 export default class FolioReader extends View {
   init(_props, cx) {
     this.lang = detectDefaultLang();
@@ -3228,18 +3463,24 @@ export default class FolioReader extends View {
     this.latestVersion = "";
     this.turns = [];
     this.turnIdx = 0;
+    this.hasUnreadLatest = false;
     this.sourceLabel = I18N[this.lang].detecting;
     this.loading = false;
     this.error = null;
     this.copiedKey = null;
     this.rev = 1;
+    this.themeRev = 1;
     this.reqSeq = 0;
     this.closed = false;
+    this.hostTabId = "";
+    this.isHostTabActive = true;
+    this.wasHostTabActive = true;
     this.anchoredTerminal = "";
     this.activePaneIdentity = "";
     this.activeProcSig = "";
     this.procWatchRunning = false;
     this.procWatchInFlight = false;
+    this.workingPollTick = 0;
     this.lastTargetKey = "";
     this.pendingReactiveKey = "";
     this.currentBindSlot = "";
@@ -3257,6 +3498,12 @@ export default class FolioReader extends View {
     this.inlineMmdPan = new Map();
     this.inlineMmdDrag = null;
     this.inlineLastDragMoved = false;
+    this.savedScrollY = 0;
+    this.scrollVpH = 0;
+    this.childHeights = [];
+    this.pendingScrollRestoreY = 0;
+    this.pendingScrollToTop = false;
+    this.scrollRestoreScheduled = false;
     this.viewerIdx = activeMermaidViewerState?.activeIdx ?? 0;
     this.viewerZoom = activeMermaidViewerState?.savedZoom ?? 1.0;
     this.viewerTab = activeMermaidViewerState?.savedTab ?? "preview";
@@ -3269,6 +3516,8 @@ export default class FolioReader extends View {
     this.pendingThemeSig = "";
     this.failedThemeSig = "";
     this.handle = cx.focus_handle();
+    this.scroll =
+      !checking() && typeof ScrollHandle?.new === "function" ? ScrollHandle.new() : null;
 
     if (checking()) return;
 
@@ -3282,8 +3531,157 @@ export default class FolioReader extends View {
     if (props()?.overlay) {
       this.handle.focus();
     }
-    this.refresh(cx, true);
+
+    const initTarget = this.resolveTarget();
+    const initPaneId = this.makePaneIdentity(initTarget);
+    const hydrated = this.hydrateReadingState(initPaneId);
+    if (hydrated) {
+      this.scheduleScrollWork(cx);
+      this.refresh(cx, false);
+    } else {
+      this.refresh(cx, true);
+    }
     this.ensureProcessWatch(cx);
+  }
+
+  makePaneIdentity(target) {
+    return `${target?.machine ?? "local"}|${target?.terminal ?? ""}|${target?.agentKind ?? ""}|${normPathKey(target?.cwd)}`;
+  }
+
+  captureScrollMetrics() {
+    if (!this.scroll || checking()) return this.savedScrollY;
+    try {
+      const off = this.scroll.offset?.();
+      const vp = this.scroll.viewport_size?.();
+      if (vp && Number(vp.height) > 0) {
+        this.scrollVpH = Number(vp.height);
+      }
+      if (off && Number.isFinite(off.y)) {
+        if ((vp && Number(vp.height) > 0) || off.y > 0) {
+          this.savedScrollY = Math.max(0, Number(off.y));
+        }
+      }
+    } catch {}
+    return this.savedScrollY;
+  }
+
+  isScrolledDown() {
+    const y = this.captureScrollMetrics();
+    return y > 72;
+  }
+
+  saveReadingState(paneIdentityOverride = "") {
+    if (checking() || this.mode === "terminal") return;
+    const key = paneIdentityOverride || this.activePaneIdentity;
+    if (!key || this.turns.length === 0) return;
+    this.captureScrollMetrics();
+    const snap = {
+      turns: this.turns,
+      turnIdx: this.turnIdx,
+      mode: this.mode,
+      sessionId: this.sessionId,
+      sessionUid: this.sessionUid,
+      boundBy: this.boundBy,
+      sourceLabel: this.sourceLabel,
+      scrollY: this.savedScrollY,
+      hasUnreadLatest: this.hasUnreadLatest,
+      mermaidCardModeEntries: Array.from(this.mermaidCardMode.entries()).slice(-40),
+      inlineMmdPanEntries: Array.from(this.inlineMmdPan.entries()).slice(-40),
+      updatedAt: Date.now(),
+    };
+    putReadingCache(key, snap);
+    if (this.sessionUid) {
+      putReadingCache(`uid:${this.sessionUid}`, snap);
+    }
+  }
+
+  hydrateReadingState(paneId) {
+    if (!paneId) return false;
+    const snap = READING_STATE_CACHE.get(paneId);
+    if (!snap || !Array.isArray(snap.turns) || snap.turns.length === 0) return false;
+    this.activePaneIdentity = paneId;
+    this.turns = snap.turns;
+    this.turnIdx = Math.min(Math.max(0, Number(snap.turnIdx) || 0), snap.turns.length - 1);
+    this.mode = snap.mode === "codes" ? "codes" : "markdown";
+    this.sessionId = snap.sessionId || "";
+    this.sessionUid = snap.sessionUid || "";
+    this.boundBy = snap.boundBy || "";
+    this.sourceLabel = snap.sourceLabel || this.sourceLabel;
+    this.hasUnreadLatest = Boolean(snap.hasUnreadLatest) && this.turnIdx > 0;
+    this.savedScrollY = Math.max(0, Number(snap.scrollY) || 0);
+    this.pendingScrollRestoreY = this.savedScrollY;
+    this.error = null;
+    if (Array.isArray(snap.mermaidCardModeEntries)) {
+      this.mermaidCardMode = new Map(snap.mermaidCardModeEntries);
+    }
+    if (Array.isArray(snap.inlineMmdPanEntries)) {
+      this.inlineMmdPan = new Map(snap.inlineMmdPanEntries);
+    }
+    return true;
+  }
+
+  applyPendingScrollNow() {
+    if (!this.scroll || checking()) return;
+    if (this.pendingScrollToTop) {
+      this.pendingScrollToTop = false;
+      this.pendingScrollRestoreY = 0;
+      this.savedScrollY = 0;
+      try {
+        this.scroll.scroll_to_item?.(0);
+      } catch {}
+      return;
+    }
+    if (this.pendingScrollRestoreY > 36 && this.childHeights.length > 1) {
+      let curY = 0;
+      let vpH = this.scrollVpH;
+      try {
+        const off = this.scroll.offset?.();
+        const vp = this.scroll.viewport_size?.();
+        if (off && Number.isFinite(off.y)) curY = off.y;
+        if (vp && Number(vp.height) > 0) vpH = Number(vp.height);
+      } catch {}
+      if (curY <= 8) {
+        const idx = pickRestoreChildIndex(this.childHeights, this.pendingScrollRestoreY, vpH);
+        if (idx > 0) {
+          try {
+            this.scroll.scroll_to_item?.(idx);
+          } catch {}
+        }
+      }
+      if (vpH > 40) {
+        this.pendingScrollRestoreY = 0;
+      }
+    }
+  }
+
+  scheduleScrollWork(cx) {
+    if (!this.scroll || checking() || this.scrollRestoreScheduled) return;
+    if (!this.pendingScrollToTop && !(this.pendingScrollRestoreY > 36)) return;
+    this.scrollRestoreScheduled = true;
+    cx.timer.after(32, (cx2) => {
+      this.scrollRestoreScheduled = false;
+      if (this.closed) return;
+      this.applyPendingScrollNow();
+      cx2.notify();
+    });
+  }
+
+  jumpToTurn(cx, nextTurnIdx) {
+    const clamped = Math.min(Math.max(0, nextTurnIdx), Math.max(0, this.turns.length - 1));
+    if (clamped === this.turnIdx && !this.hasUnreadLatest) return;
+    this.turnIdx = clamped;
+    if (clamped === 0) {
+      this.hasUnreadLatest = false;
+    }
+    this.savedScrollY = 0;
+    this.pendingScrollRestoreY = 0;
+    this.pendingScrollToTop = true;
+    this.childHeights = [];
+    this.rev += 1;
+    this.applyPendingScrollNow();
+    this.scheduleScrollWork(cx);
+    this.saveReadingState();
+    cx.notify();
   }
 
   currentPalette(isOverlay = Boolean(props()?.overlay)) {
@@ -3335,6 +3733,7 @@ export default class FolioReader extends View {
       if (this.applyGpuiBaseThemeNow(cx2, latest)) {
         this.pendingThemeSig = "";
         this.failedThemeSig = "";
+        this.themeRev += 1;
         this.rev += 1;
         cx2.notify();
         return;
@@ -3345,6 +3744,7 @@ export default class FolioReader extends View {
         this.pendingThemeSig = "";
         if (this.applyGpuiBaseThemeNow(cx3, latest2)) {
           this.failedThemeSig = "";
+          this.themeRev += 1;
           this.rev += 1;
           cx3.notify();
         } else {
@@ -3355,8 +3755,15 @@ export default class FolioReader extends View {
   }
 
   async close() {
+    if (!props()?.mermaidViewer) {
+      this.saveReadingState();
+    }
     this.closed = true;
     this.reqSeq += 1;
+    try {
+      this.scroll?.release?.();
+    } catch {}
+    this.scroll = null;
     const p = props();
     if (p?.mermaidViewer && activeMermaidViewerState?.overlayId === p?.overlay) {
       activeMermaidViewerState.overlayId = "";
@@ -3424,6 +3831,7 @@ export default class FolioReader extends View {
     try {
       localStorage.setItem("folio.lang", this.lang);
     } catch {}
+    this.themeRev += 1;
     this.rev += 1;
     cx.notify();
   }
@@ -3543,11 +3951,16 @@ export default class FolioReader extends View {
     const isOverlay = Boolean(props()?.overlay);
     const ownPaneId = props()?.pane || "";
     const seedTerminal = !isOverlay && !this.anchoredTerminal ? lastSplitSeedTerminal : "";
+    const seedTabId =
+      !isOverlay && !this.hostTabId ? (props()?.hostTab || lastSplitSeedTab || "") : "";
     if (seedTerminal) lastSplitSeedTerminal = "";
+    if (seedTabId && lastSplitSeedTab === seedTabId) lastSplitSeedTab = "";
 
-    const { targetPane, anchoredTerminal } = selectTargetTerminal({
+    const { targetPane, anchoredTerminal, hostTabId, isHostTabActive } = selectTargetTerminal({
       isOverlay,
       ownPaneId,
+      lockedTabId: !isOverlay ? this.hostTabId : "",
+      seedTabId,
       focusedInfo: f,
       allPanes,
       allSpaces,
@@ -3557,10 +3970,18 @@ export default class FolioReader extends View {
       seedTerminal,
     });
     this.anchoredTerminal = anchoredTerminal;
+    if (!isOverlay && hostTabId && !this.hostTabId) {
+      this.hostTabId = hostTabId;
+    }
+    this.isHostTabActive = isHostTabActive;
 
     const terminal = targetPane?.terminal ?? (isOverlay ? f?.terminal ?? null : null);
     const machineFromTerm = terminal && terminal.includes("/") ? terminal.split("/")[0] : null;
-    const machine = machineFromTerm ?? activeSpace?.machine ?? null;
+    const hostSpace =
+      !isOverlay && this.hostTabId
+        ? allSpaces.find((s) => Array.isArray(s.tabs) && s.tabs.some((tb) => tb.id === this.hostTabId))
+        : null;
+    const machine = machineFromTerm ?? hostSpace?.machine ?? activeSpace?.machine ?? null;
     const agentObj = terminal ? allAgents.find((a) => a.address === terminal) : null;
     const termObj = terminal ? allTerms.find((x) => x.address === terminal) : null;
     const agentKind = normalizeAgentKind(
@@ -3600,6 +4021,8 @@ export default class FolioReader extends View {
     return {
       terminal,
       paneId: targetPane?.pane ?? "",
+      hostTabId: this.hostTabId || hostTabId || "",
+      isHostTabActive,
       machine,
       agentKind,
       cwd,
@@ -3628,24 +4051,40 @@ export default class FolioReader extends View {
           this.procWatchRunning = false;
           return;
         }
+        const target = this.resolveTarget();
+        const isOffscreenSplit = !props()?.overlay && !target.isHostTabActive;
+        if (!isOffscreenSplit && this.turns.length > 0 && this.mode !== "terminal") {
+          this.saveReadingState();
+        }
         if (
+          !isOffscreenSplit &&
           !this.loading &&
           !this.procWatchInFlight &&
           this.mode !== "terminal"
         ) {
-          const target = this.resolveTarget();
           if (target.terminal && target.agentKind && !this.isMachineUnavailable(target.machine)) {
+            if (target.status === "working") {
+              this.workingPollTick += 1;
+              if (this.workingPollTick % 2 === 0) {
+                this.refresh(cxNext, false);
+                step(cxNext);
+                return;
+              }
+            } else {
+              this.workingPollTick = 0;
+            }
             const reqSeqAtStart = this.reqSeq;
             const watchedTerminal = target.terminal;
             const watchedKind = target.agentKind;
-            const watchedPaneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
+            const watchedPaneId = this.makePaneIdentity(target);
             this.procWatchInFlight = true;
             cxNext.spawn(async (cxAsync) => {
               try {
                 const pInfo = await this.inspectTerminalProcess(watchedTerminal, watchedKind, target.machine);
                 if (herdrWindow()?.visible === false) return;
                 const nowTarget = this.resolveTarget();
-                const currentResolvedPaneId = `${nowTarget.machine ?? "local"}|${nowTarget.terminal ?? ""}|${nowTarget.agentKind}|${normPathKey(nowTarget.cwd)}`;
+                if (!props()?.overlay && !nowTarget.isHostTabActive) return;
+                const currentResolvedPaneId = this.makePaneIdentity(nowTarget);
                 if (
                   !canApplyWatchResult({
                     closed: this.closed,
@@ -3665,6 +4104,8 @@ export default class FolioReader extends View {
                   this.ephemeralPins.clear();
                   this.turns = [];
                   this.turnIdx = 0;
+                  this.hasUnreadLatest = false;
+                  this.savedScrollY = 0;
                   this.copiedKey = null;
                   this.sessionId = "";
                   this.sessionUid = "";
@@ -3803,9 +4244,14 @@ export default class FolioReader extends View {
 
   clearStaleStateOnPaneSwitch(paneIdentity) {
     if (this.activePaneIdentity && this.activePaneIdentity !== paneIdentity) {
+      this.saveReadingState(this.activePaneIdentity);
       this.ephemeralPins.clear();
       this.turns = [];
       this.turnIdx = 0;
+      this.hasUnreadLatest = false;
+      this.savedScrollY = 0;
+      this.pendingScrollRestoreY = 0;
+      this.childHeights = [];
       this.copiedKey = null;
       this.error = null;
       this.sessionId = "";
@@ -3817,6 +4263,7 @@ export default class FolioReader extends View {
       this.currentBindPersistable = false;
       this.currentProcInst = "";
       this.activeProcSig = "";
+      this.hydrateReadingState(paneIdentity);
     }
     this.activePaneIdentity = paneIdentity;
   }
@@ -3825,13 +4272,23 @@ export default class FolioReader extends View {
     if (checking() || this.closed) return;
     const L = this.L();
     const target = this.resolveTarget();
-    const paneIdentity = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
-    const nextKey = `${paneIdentity}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
+    if (!props()?.overlay && !target.isHostTabActive && this.turns.length > 0 && !manual) {
+      return;
+    }
+    const paneIdentity = this.makePaneIdentity(target);
+    const hadCachedSwitch =
+      this.activePaneIdentity &&
+      this.activePaneIdentity !== paneIdentity &&
+      READING_STATE_CACHE.has(paneIdentity);
 
     const myReq = ++this.reqSeq;
 
-    // Synchronously drop previous pane's turns so stale content is never visible or copyable while refreshing
+    // Save outgoing pane state & synchronously drop/hydrate on genuine pane switch
     this.clearStaleStateOnPaneSwitch(paneIdentity);
+    if (hadCachedSwitch) {
+      manual = false;
+      this.scheduleScrollWork(cx);
+    }
     if (this.mode === "terminal") {
       this.activeProcSig = "";
     }
@@ -3878,6 +4335,7 @@ export default class FolioReader extends View {
             ? [{ time: "Terminal", text: clamped.text, rawCodeOnly: true, rawTruncated: clamped.truncated }]
             : [];
           this.turnIdx = 0;
+          this.hasUnreadLatest = false;
           this.sessionId = "";
           this.sessionCandidates = [];
           this.pickingSession = false;
@@ -3891,6 +4349,8 @@ export default class FolioReader extends View {
             this.ephemeralPins.clear();
             this.turns = [];
             this.turnIdx = 0;
+            this.hasUnreadLatest = false;
+            this.savedScrollY = 0;
             this.copiedKey = null;
             this.sessionId = "";
             this.sessionUid = "";
@@ -3910,6 +4370,8 @@ export default class FolioReader extends View {
             this.ephemeralPins.delete(this.currentBindSlot);
             this.turns = [];
             this.turnIdx = 0;
+            this.hasUnreadLatest = false;
+            this.savedScrollY = 0;
             this.sessionId = "";
             this.sessionUid = "";
             this.boundBy = "";
@@ -3942,28 +4404,41 @@ export default class FolioReader extends View {
           this.sourceLabel = `${target.machine ?? L2.localWin} · ${String(parsed?.agent || target.agentKind).toUpperCase()}`;
 
           if (parsed?.ok) {
-            const prevTurn = !manual && this.turnIdx > 0 ? this.turns[this.turnIdx] : null;
+            const scrolledDownNow = this.isScrolledDown();
+            const prevTurnsSnapshot = this.turns;
+            const prevTurnIdxSnapshot = this.turnIdx;
+            const prevUnreadSnapshot = this.hasUnreadLatest;
+
             this.sessionId = String(parsed.sessionId || "");
             this.sessionUid = String(parsed.sessionUid || "");
             this.boundBy = String(parsed.boundBy || "");
             this.pickingSession = false;
             const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
-            this.turns = rawTurns.slice().reverse();
-            if (manual) {
-              this.turnIdx = 0;
-            } else if (prevTurn) {
-              const prevPrefix = String(prevTurn.text || "").slice(0, 64);
-              const keepIdx = this.turns.findIndex(
-                (item) => item.time === prevTurn.time && String(item.text || "").slice(0, 64) === prevPrefix
-              );
-              this.turnIdx = keepIdx >= 0 ? keepIdx : Math.min(this.turnIdx, Math.max(0, this.turns.length - 1));
-            } else if (this.turnIdx >= this.turns.length) {
-              this.turnIdx = 0;
+            const nextTurns = rawTurns.slice().reverse();
+
+            const reconciled = reconcileTurnsOnRefresh({
+              prevTurns: prevTurnsSnapshot,
+              nextTurns,
+              prevTurnIdx: prevTurnIdxSnapshot,
+              manual,
+              isScrolledDown: scrolledDownNow,
+              prevHasUnread: prevUnreadSnapshot,
+            });
+
+            this.turns = nextTurns;
+            this.turnIdx = reconciled.turnIdx;
+            this.hasUnreadLatest = reconciled.hasUnreadLatest;
+            if (reconciled.resetScrollToTop) {
+              this.pendingScrollToTop = true;
+              this.applyPendingScrollNow();
+              this.scheduleScrollWork(cx2);
             }
             this.error = this.turns.length > 0 ? null : L2.sessionBoundEmpty(this.shortSessionId(this.sessionId));
+            this.saveReadingState(paneIdentity);
           } else if (parsed?.reason === "ambiguous" && this.sessionCandidates.length > 0) {
             this.turns = [];
             this.turnIdx = 0;
+            this.hasUnreadLatest = false;
             this.sessionId = "";
             this.sessionUid = "";
             this.boundBy = "";
@@ -3972,6 +4447,7 @@ export default class FolioReader extends View {
           } else if (parsed?.reason === "exec_error") {
             this.turns = [];
             this.turnIdx = 0;
+            this.hasUnreadLatest = false;
             this.sessionId = "";
             this.sessionUid = "";
             this.boundBy = "";
@@ -3980,6 +4456,7 @@ export default class FolioReader extends View {
           } else {
             this.turns = [];
             this.turnIdx = 0;
+            this.hasUnreadLatest = false;
             this.sessionId = "";
             this.sessionUid = "";
             this.boundBy = "";
@@ -5020,40 +5497,53 @@ export default class FolioReader extends View {
       const target = this.resolveTarget();
       liveTarget = target;
       liveAgentKind = target.agentKind;
-      const paneId = `${target.machine ?? "local"}|${target.terminal ?? ""}|${target.agentKind}|${normPathKey(target.cwd)}`;
-      if (this.activePaneIdentity && paneId !== this.activePaneIdentity) {
-        if (this.mode === "terminal" && target.agentKind) {
-          this.mode = "markdown";
+      const isOffscreenSplit = !isOverlay && !target.isHostTabActive;
+
+      if (isOffscreenSplit) {
+        if (this.wasHostTabActive) {
+          this.wasHostTabActive = false;
+          this.saveReadingState();
         }
-        this.ephemeralPins.clear();
-        this.turns = [];
-        this.turnIdx = 0;
-        this.copiedKey = null;
-        this.error = null;
-        this.sessionId = "";
-        this.sessionUid = "";
-        this.sessionCandidates = [];
-        this.pickingSession = false;
-        this.activeProcSig = "";
-      }
-      const liveKey = `${paneId}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
-      if (this.lastTargetKey && liveKey !== this.lastTargetKey && liveKey !== this.pendingReactiveKey) {
-        this.pendingReactiveKey = liveKey;
-        const immediate = paneId !== this.activePaneIdentity;
-        cx.timer.after(immediate ? 20 : 280, (cx2) => {
-          if (
-            !this.closed &&
-            this.pendingReactiveKey === liveKey &&
-            liveKey !== this.lastTargetKey
-          ) {
-            this.refresh(cx2, immediate);
+      } else {
+        if (!this.wasHostTabActive) {
+          this.wasHostTabActive = true;
+          if (this.savedScrollY > 36) {
+            this.pendingScrollRestoreY = this.savedScrollY;
+            this.scheduleScrollWork(cx);
           }
-        });
+        }
+        const paneId = this.makePaneIdentity(target);
+        if (this.activePaneIdentity && paneId !== this.activePaneIdentity) {
+          if (this.mode === "terminal" && target.agentKind) {
+            this.mode = "markdown";
+          }
+          this.clearStaleStateOnPaneSwitch(paneId);
+          this.scheduleScrollWork(cx);
+        }
+        const liveKey = `${paneId}|${this.activeProcSig}|${target.status}|${target.seq}|${target.peerCount}`;
+        if (this.lastTargetKey && liveKey !== this.lastTargetKey && liveKey !== this.pendingReactiveKey) {
+          this.pendingReactiveKey = liveKey;
+          const paneSwitched = paneId !== this.activePaneIdentity;
+          cx.timer.after(paneSwitched ? 20 : 280, (cx2) => {
+            if (
+              !this.closed &&
+              this.pendingReactiveKey === liveKey &&
+              liveKey !== this.lastTargetKey
+            ) {
+              this.refresh(cx2, paneSwitched && this.turns.length === 0);
+            }
+          });
+        }
       }
     }
 
     const current = this.turns[this.turnIdx] ?? null;
-    const turnKey = `t${this.turnIdx}-r${this.rev}`;
+    const currentSig = current
+      ? shortTurnHash(
+          `${current.time || ""}|${current.text?.length || 0}|${String(current.text || "").slice(0, 96)}|${String(current.text || "").slice(-96)}`
+        )
+      : "empty";
+    const turnKey = `t-${this.sessionUid || "s"}-${currentSig}-v${this.themeRev}`;
     const turnWasTruncated =
       Boolean(current?.rawTruncated) ||
       Boolean(current && sanitizeText(current.text).length > MAX_TURN_CHARS);
@@ -5062,35 +5552,65 @@ export default class FolioReader extends View {
         ? [{ kind: "code", index: 1, lang: "terminal", code: current.text, rawTruncated: turnWasTruncated }]
         : splitMarkdown(current.text, L.truncatedNotice, turnWasTruncated)
       : [];
+    const linkRefFooter = extractLinkReferenceDefs(segments);
     const codeSegments = segments.filter((s) => s.kind === "code");
     const mermaidSegments = codeSegments.filter((s) => isMermaidLang(s.lang));
-    const visibleSegments = this.mode === "codes" ? codeSegments : segments;
+    const rawVisibleSegments = this.mode === "codes" ? codeSegments : segments;
+    const expandedSegments = [];
+    for (const seg of rawVisibleSegments) {
+      if (seg.kind === "code") {
+        expandedSegments.push(seg);
+      } else {
+        for (const chunkText of chunkProseForScroll(seg.text, linkRefFooter)) {
+          expandedSegments.push({ kind: "md", text: chunkText });
+        }
+      }
+    }
+
+    if (this.childHeights.length > expandedSegments.length) {
+      this.childHeights.length = expandedSegments.length;
+    }
 
     // Strict 800-line total budget across all rendered code cards (never exceeds MAX_TOTAL_CODE_LINES)
     let remainingLines = MAX_TOTAL_CODE_LINES;
     const hotkeyShownCodes = new Map();
-    const renderedSegmentNodes = visibleSegments.map((seg, idx) => {
+    const renderedSegmentNodes = expandedSegments.map((seg, idx) => {
+      const measureChild = (el) =>
+        el.on_size_change((sz) => {
+          const appZoom = Math.max(0.25, Number(settings()?.zoom) || 1);
+          this.childHeights[idx] = Math.round(sz.height / appZoom);
+          if (
+            idx + 1 === expandedSegments.length &&
+            this.pendingScrollRestoreY > 36 &&
+            this.scrollVpH > 40
+          ) {
+            this.applyPendingScrollNow();
+          }
+        });
+
       if (seg.kind === "code") {
         const built = this.renderCodeCard(p, seg, turnKey, monoFont, remainingLines, mermaidSegments);
         remainingLines = Math.max(0, remainingLines - built.usedLines);
         if (built.usedLines > 0) {
           hotkeyShownCodes.set(seg.index, built.shownCode);
         }
-        return built.element;
+        return measureChild(built.element);
       }
-      return div()
-        .id(`prose-${turnKey}-${p.shortHash}-${idx}`)
-        .w_full()
-        .px(2)
-        .child(
-          TextView.markdown(
-            `tv-md-${this.sessionUid || "session"}-${p.shortHash}-${this.turnIdx}-${this.rev}-${idx}`,
-            seg.text
+      return measureChild(
+        div()
+          .id(`prose-${turnKey}-${p.shortHash}-${idx}`)
+          .w_full()
+          .px(2)
+          .child(
+            TextView.markdown(
+              `tv-md-${this.sessionUid || "session"}-${p.shortHash}-${currentSig}-${this.themeRev}-${idx}`,
+              seg.text
+            )
+              .selectable(true)
+              .raw_html(false)
+              .text_color(p.fg)
           )
-            .selectable(true)
-            .raw_html(false)
-            .text_color(p.fg)
-        );
+      );
     });
 
     const canSwitchSession =
@@ -5099,10 +5619,13 @@ export default class FolioReader extends View {
       (this.sessionCandidates.length > 1 || this.boundBy === "user");
 
     const shortId = this.sessionId ? this.shortSessionId(this.sessionId) : "";
-    const sourceBadgeText = this.loading
-      ? L.syncing
-      : `${this.sourceLabel}${shortId && this.mode !== "terminal" ? ` · #${shortId}` : ""}${canSwitchSession ? " ▾" : ""}`;
+    const sourceBadgeText =
+      this.loading && this.turns.length === 0
+        ? L.syncing
+        : `${this.sourceLabel}${shortId && this.mode !== "terminal" ? ` · #${shortId}` : ""}${canSwitchSession ? " ▾" : ""}`;
 
+    const liveStatus =
+      this.mode !== "terminal" && liveTarget?.agentKind ? String(liveTarget?.status || "") : "";
     const totalTurns = this.turns.length;
     const displayNum = totalTurns > 0 ? totalTurns - this.turnIdx : 0;
     const canGoOlder = this.turnIdx + 1 < totalTurns;
@@ -5137,15 +5660,11 @@ export default class FolioReader extends View {
             return;
           }
           if (e.key === "[" && this.turnIdx + 1 < this.turns.length) {
-            this.turnIdx += 1;
-            this.rev += 1;
-            cx2.notify();
+            this.jumpToTurn(cx2, this.turnIdx + 1);
             return;
           }
           if (e.key === "]" && this.turnIdx > 0) {
-            this.turnIdx -= 1;
-            this.rev += 1;
-            cx2.notify();
+            this.jumpToTurn(cx2, this.turnIdx - 1);
             return;
           }
         }
@@ -5181,15 +5700,61 @@ export default class FolioReader extends View {
                       .text_color(p.muted)
                       .child(sourceBadgeText)
               )
+              .when(liveStatus === "working", (el) =>
+                el.child(
+                  h_flex()
+                    .id("folio-live-working")
+                    .h(22)
+                    .px(7)
+                    .gap(5)
+                    .rounded(5)
+                    .items_center()
+                    .bg(p.surface)
+                    .border(1)
+                    .border_color(p.border)
+                    .tooltip(L.statusWorkingTip)
+                    .child(
+                      div()
+                        .w(10)
+                        .text_size(11)
+                        .text_color(p.muted)
+                        .frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 110)
+                    )
+                    .child(div().text_size(11).text_color(p.muted).child(L.statusWorking))
+                )
+              )
+              .when(liveStatus === "blocked", (el) =>
+                el.child(
+                  h_flex()
+                    .id("folio-live-blocked")
+                    .h(22)
+                    .px(7)
+                    .gap(5)
+                    .rounded(5)
+                    .items_center()
+                    .bg(p.surface)
+                    .border(1)
+                    .border_color(p.border)
+                    .tooltip(L.statusBlockedTip)
+                    .child(div().size(5).rounded_full().bg(p.working))
+                    .child(div().text_size(11).text_color(p.muted).child(L.statusBlocked))
+                )
+              )
           )
           .child(
             h_flex()
-              .gap(4)
+              .p(2)
+              .gap(2)
+              .rounded(7)
+              .bg(p.surface)
+              .border(1)
+              .border_color(p.border)
               .items_center()
               .child(
                 this.pill(p, "mode-markdown", L.full, this.mode === "markdown", (_e, cx2) => {
                   const fromTerm = this.mode === "terminal";
                   this.mode = "markdown";
+                  this.saveReadingState();
                   if (fromTerm || (!this.turns.length && !this.pickingSession)) {
                     this.refresh(cx2, true);
                   } else {
@@ -5201,6 +5766,7 @@ export default class FolioReader extends View {
                 this.pill(p, "mode-codes", L.codes(codeSegments.length), this.mode === "codes", (_e, cx2) => {
                   const fromTerm = this.mode === "terminal";
                   this.mode = "codes";
+                  this.saveReadingState();
                   if (fromTerm || (!this.turns.length && !this.pickingSession)) {
                     this.refresh(cx2, true);
                   } else {
@@ -5211,57 +5777,140 @@ export default class FolioReader extends View {
           )
           .child(
             h_flex()
-              .gap(4)
+              .gap(5)
               .items_center()
-              .when(totalTurns > 1 && this.mode !== "terminal", (el) =>
-                el
-                  .child(
-                    canGoOlder
-                      ? this.pill(p, "prev-turn", "◀", false, (_e, cx2) => {
-                          this.turnIdx += 1;
-                          this.rev += 1;
-                          cx2.notify();
-                        })
-                      : h_flex().id("prev-turn").h(25).px(7).items_center().text_size(12).text_color(p.dim).child("◀")
-                  )
-                  .child(
-                    canGoNewer
-                      ? h_flex()
-                          .id("turn-counter")
-                          .h(25)
-                          .px(6)
-                          .rounded(5)
-                          .items_center()
-                          .cursor_pointer()
-                          .text_size(11.5)
-                          .text_color(p.muted)
-                          .hover((s) => s.bg(p.hover).text_color(p.fg))
-                          .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
-                          .on_click((_e, cx2) => {
-                            this.turnIdx = 0;
-                            this.rev += 1;
-                            cx2.notify();
-                          })
-                          .child(`${displayNum}/${totalTurns}${turnTime ? ` · ${turnTime}` : ""}`)
-                      : div()
-                          .id("turn-counter")
-                          .px(4)
-                          .text_size(11.5)
-                          .text_color(p.dim)
-                          .child(`${displayNum}/${totalTurns}${turnTime ? ` · ${turnTime}` : ""}`)
-                  )
-                  .child(
-                    canGoNewer
-                      ? this.pill(p, "next-turn", "▶", false, (_e, cx2) => {
-                          this.turnIdx -= 1;
-                          this.rev += 1;
-                          cx2.notify();
-                        })
-                      : h_flex().id("next-turn").h(25).px(7).items_center().text_size(12).text_color(p.dim).child("▶")
-                  )
-              )
-              .when(totalTurns === 1 && Boolean(turnTime) && this.mode !== "terminal", (el) =>
-                el.child(div().px(4).text_size(11.5).text_color(p.dim).child(turnTime))
+              .when(totalTurns >= 1 && this.mode !== "terminal", (el) =>
+                el.child(
+                  h_flex()
+                    .id("folio-turn-stepper")
+                    .h(27)
+                    .px(2)
+                    .gap(2)
+                    .rounded(7)
+                    .items_center()
+                    .bg(p.cardBg)
+                    .border(1)
+                    .border_color(canGoNewer || this.hasUnreadLatest ? p.borderStrong : p.border)
+                    .child(
+                      canGoOlder
+                        ? h_flex()
+                            .id("prev-turn")
+                            .w(23)
+                            .h(23)
+                            .rounded(5)
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(11.5)
+                            .text_color(p.fg)
+                            .hover((s) => s.bg(p.hover))
+                            .tooltip(L.prevTurnTip)
+                            .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                            .on_click((_e, cx2) => this.jumpToTurn(cx2, this.turnIdx + 1))
+                            .child("◀")
+                        : h_flex()
+                            .id("prev-turn")
+                            .w(23)
+                            .h(23)
+                            .items_center()
+                            .justify_center()
+                            .text_size(11.5)
+                            .text_color(p.dim)
+                            .opacity(0.45)
+                            .child("◀")
+                    )
+                    .child(
+                      canGoNewer || this.hasUnreadLatest
+                        ? h_flex()
+                            .id("turn-counter")
+                            .h(23)
+                            .px(7)
+                            .gap(5)
+                            .rounded(5)
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(p.hover)
+                            .hover((s) => s.bg(p.selected))
+                            .tooltip(L.jumpLatestTip)
+                            .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                            .on_click((_e, cx2) => this.jumpToTurn(cx2, 0))
+                            .when(this.hasUnreadLatest, (b) =>
+                              b.child(
+                                div()
+                                  .size(5)
+                                  .rounded_full()
+                                  .bg(p.done)
+                                  .loop("opacity", { from: 0.45, to: 1.0, period: 1800 })
+                              )
+                            )
+                            .child(
+                              div()
+                                .text_size(11.5)
+                                .font_semibold()
+                                .text_color(p.fg)
+                                .child(`${displayNum}/${totalTurns}`)
+                            )
+                            .child(
+                              div()
+                                .text_size(11)
+                                .text_color(p.muted)
+                                .child(
+                                  this.hasUnreadLatest
+                                    ? L.newReplyTag
+                                    : `${turnTime ? `${turnTime} ` : ""}↑`
+                                )
+                            )
+                        : h_flex()
+                            .id("turn-counter")
+                            .h(23)
+                            .px(6)
+                            .gap(4)
+                            .items_center()
+                            .child(
+                              div()
+                                .text_size(11.5)
+                                .font_semibold()
+                                .text_color(p.fg)
+                                .child(`${displayNum}/${totalTurns}`)
+                            )
+                            .when(Boolean(turnTime), (b) =>
+                              b.child(
+                                div()
+                                  .text_size(11)
+                                  .text_color(p.muted)
+                                  .child(`· ${turnTime}`)
+                              )
+                            )
+                    )
+                    .child(
+                      canGoNewer
+                        ? h_flex()
+                            .id("next-turn")
+                            .w(23)
+                            .h(23)
+                            .rounded(5)
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(11.5)
+                            .text_color(p.fg)
+                            .hover((s) => s.bg(p.hover))
+                            .tooltip(L.nextTurnTip)
+                            .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                            .on_click((_e, cx2) => this.jumpToTurn(cx2, this.turnIdx - 1))
+                            .child("▶")
+                        : h_flex()
+                            .id("next-turn")
+                            .w(23)
+                            .h(23)
+                            .items_center()
+                            .justify_center()
+                            .text_size(11.5)
+                            .text_color(p.dim)
+                            .opacity(0.45)
+                            .child("▶")
+                    )
+                )
               )
               .when(this.mode === "terminal", (el) =>
                 el.child(
@@ -5283,8 +5932,10 @@ export default class FolioReader extends View {
                 el
                   .child(
                     this.pill(p, "btn-dock", L.split, false, () => {
+                      this.saveReadingState();
                       lastSplitSeedTerminal =
                         liveTarget?.agentKind && liveTarget?.terminal ? liveTarget.terminal : "";
+                      lastSplitSeedTab = liveTarget?.hostTabId || focused()?.tab || "";
                       if (ov) closeOverlay(ov);
                       const focusedPane = focused()?.pane;
                       const splitTargetPane = focusedPane || liveTarget?.paneId || "";
@@ -5300,6 +5951,7 @@ export default class FolioReader extends View {
                   )
                   .child(
                     this.pill(p, "btn-close", "✕", false, () => {
+                      this.saveReadingState();
                       if (ov) closeOverlay(ov);
                     })
                   )
@@ -5312,6 +5964,15 @@ export default class FolioReader extends View {
           .flex_1()
           .min_h(0)
           .overflow_y_scrollbar()
+          .when(Boolean(this.scroll), (el) => el.track_scroll(this.scroll))
+          .on_size_change((sz, cx2) => {
+            const appZoom = Math.max(0.25, Number(settings()?.zoom) || 1);
+            this.scrollVpH = Math.round(sz.height / appZoom);
+            if (this.scrollVpH > 40 && (this.pendingScrollToTop || this.pendingScrollRestoreY > 36)) {
+              this.applyPendingScrollNow();
+              this.scheduleScrollWork(cx2);
+            }
+          })
           .px(18)
           .py(14)
           .gap(12)
