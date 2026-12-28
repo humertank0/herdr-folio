@@ -11,15 +11,380 @@ export function isMermaidLang(lang) {
   return /^(?:mermaid|mmd)$/i.test(String(lang || "").trim());
 }
 
-function withAlphaSafe(color, alphaHex, fallback) {
-  if (typeof color !== "string" || !color.startsWith("#")) return fallback;
-  const hex = color.slice(1);
-  if (/^[0-9a-fA-F]{6}$/.test(hex)) return `#${hex}${alphaHex}`;
-  if (/^[0-9a-fA-F]{8}$/.test(hex)) return `#${hex.slice(0, 6)}${alphaHex}`;
+export function parseHexColor(raw) {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s.startsWith("#")) return null;
+  const hex = s.slice(1);
   if (/^[0-9a-fA-F]{3}$/.test(hex)) {
-    return `#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}${alphaHex}`;
+    return {
+      r: parseInt(hex[0] + hex[0], 16),
+      g: parseInt(hex[1] + hex[1], 16),
+      b: parseInt(hex[2] + hex[2], 16),
+      a: 1,
+    };
   }
-  return fallback;
+  if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+    return {
+      r: parseInt(hex[0] + hex[0], 16),
+      g: parseInt(hex[1] + hex[1], 16),
+      b: parseInt(hex[2] + hex[2], 16),
+      a: parseInt(hex[3] + hex[3], 16) / 255,
+    };
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(hex)) {
+    return {
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      a: 1,
+    };
+  }
+  if (/^[0-9a-fA-F]{8}$/.test(hex)) {
+    return {
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      a: parseInt(hex.slice(6, 8), 16) / 255,
+    };
+  }
+  return null;
+}
+
+export function toHex6({ r, g, b }) {
+  const clampByte = (n) => Math.max(0, Math.min(255, Math.round(Number(n) || 0)));
+  return (
+    "#" +
+    clampByte(r).toString(16).padStart(2, "0") +
+    clampByte(g).toString(16).padStart(2, "0") +
+    clampByte(b).toString(16).padStart(2, "0")
+  );
+}
+
+export function toOpaqueHex(color, backdropHex = "#16181d") {
+  const bg = parseHexColor(backdropHex) || { r: 22, g: 24, b: 29, a: 1 };
+  const fg = parseHexColor(color);
+  if (!fg || fg.a <= 0.001) return toHex6(bg);
+  if (fg.a >= 0.999) return toHex6(fg);
+  const a = fg.a;
+  return toHex6({
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a),
+  });
+}
+
+export function mixHex(hexA, hexB, weightB = 0.5) {
+  const a = parseHexColor(hexA) || { r: 22, g: 24, b: 29, a: 1 };
+  const b = parseHexColor(hexB) || { r: 228, g: 231, b: 238, a: 1 };
+  const w = Math.max(0, Math.min(1, Number(weightB) || 0));
+  return toHex6({
+    r: a.r * (1 - w) + b.r * w,
+    g: a.g * (1 - w) + b.g * w,
+    b: a.b * (1 - w) + b.b * w,
+  });
+}
+
+export function tintOver(accentHex, baseHex, opacity = 0.14) {
+  const base = toOpaqueHex(baseHex, "#16181d");
+  const fg = toOpaqueHex(accentHex, base);
+  return mixHex(base, fg, opacity);
+}
+
+export function relLuminance(hex) {
+  const c = parseHexColor(hex) || { r: 0, g: 0, b: 0 };
+  const lin = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+}
+
+export function contrastRatio(hex1, hex2) {
+  const l1 = relLuminance(hex1);
+  const l2 = relLuminance(hex2);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+export function ensureContrast(
+  candidate,
+  bgHex,
+  fallbackDark = "#181a1f",
+  fallbackLight = "#eef1f7",
+  minRatio = 4.5
+) {
+  const bg = toOpaqueHex(bgHex, "#16181d");
+  const darkPole = toOpaqueHex(fallbackDark, "#111318");
+  const lightPole = toOpaqueHex(fallbackLight, "#f8f9fc");
+  let pole = contrastRatio(darkPole, bg) >= contrastRatio(lightPole, bg) ? darkPole : lightPole;
+  if (contrastRatio(pole, bg) < minRatio) {
+    pole = contrastRatio("#111318", bg) >= contrastRatio("#f8f9fc", bg) ? "#111318" : "#f8f9fc";
+  }
+
+  const pc = parseHexColor(candidate);
+  if (!pc || pc.a <= 0.05) return pole;
+
+  const c = toOpaqueHex(candidate, bg);
+  const ratio = contrastRatio(c, bg);
+  if (ratio >= minRatio) return c;
+  if (ratio < 1.6) return pole;
+
+  for (let step = 1; step <= 10; step++) {
+    const nudged = mixHex(c, pole, step / 10);
+    if (contrastRatio(nudged, bg) >= minRatio) return nudged;
+  }
+  return pole;
+}
+
+function shortPaletteHash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+export function resolveFolioPalette(rawTheme = {}, options = {}) {
+  if (rawTheme && rawTheme.__folioPalette === true) return rawTheme;
+  const t = rawTheme && typeof rawTheme === "object" ? rawTheme : {};
+  const isOverlay = Boolean(options?.isOverlay);
+  const appearanceHint =
+    options?.appearance === "light" || options?.appearance === "dark" ? options.appearance : "";
+
+  const rawFg = parseHexColor(t.foreground);
+  let preferLight =
+    appearanceHint === "light" ? true : appearanceHint === "dark" ? false : null;
+  if (preferLight === null && rawFg && rawFg.a >= 0.35) {
+    preferLight = relLuminance(toHex6(rawFg)) < 0.35;
+  }
+  const fallbackBackdrop = preferLight ? "#f7f6f2" : "#16181d";
+
+  const panelCandidates = isOverlay
+    ? [t.canvas, t.popover, t.surface, t.raised, t.background]
+    : [t.canvas, t.surface, t.popover, t.raised, t.background];
+
+  const opaquePanels = [];
+  for (const cand of panelCandidates) {
+    const p = parseHexColor(cand);
+    if (p && p.a >= 0.35) {
+      opaquePanels.push(toOpaqueHex(cand, fallbackBackdrop));
+    }
+  }
+
+  let pageBg = "";
+  if (rawFg && rawFg.a >= 0.35) {
+    const fgRawHex = toHex6(rawFg);
+    for (const cHex of opaquePanels) {
+      if (contrastRatio(fgRawHex, cHex) >= 3.5) {
+        pageBg = cHex;
+        break;
+      }
+    }
+  }
+  if (!pageBg) {
+    pageBg = opaquePanels[0] || fallbackBackdrop;
+  }
+
+  const isLight = relLuminance(pageBg) > 0.42;
+  const fg = ensureContrast(t.foreground, pageBg, "#181a1f", "#eef1f7", 5.2);
+
+  const pChrome = parseHexColor(t.chrome ?? t.surface);
+  let chrome =
+    pChrome && pChrome.a >= 0.35
+      ? toOpaqueHex(t.chrome ?? t.surface, pageBg)
+      : mixHex(pageBg, "#000000", isLight ? 0.045 : 0.16);
+  if (contrastRatio(fg, chrome) < 4.0) {
+    chrome = mixHex(pageBg, isLight ? "#000000" : "#ffffff", 0.045);
+  }
+
+  const pSurf = parseHexColor(t.surface ?? t.raised ?? t.chrome);
+  let surface =
+    pSurf && pSurf.a >= 0.35
+      ? toOpaqueHex(t.surface ?? t.raised ?? t.chrome, pageBg)
+      : mixHex(pageBg, fg, 0.05);
+  if (contrastRatio(fg, surface) < 4.0) {
+    surface = mixHex(pageBg, fg, 0.05);
+  }
+
+  let cardBg = "";
+  const pBg = parseHexColor(t.background);
+  if (pBg && pBg.a >= 0.35) {
+    const candBg = toOpaqueHex(t.background, pageBg);
+    if (contrastRatio(fg, candBg) >= 4.5) {
+      cardBg = candBg;
+    }
+  }
+  if (!cardBg) {
+    const pInput = parseHexColor(t.input);
+    if (isLight && pInput && pInput.a >= 0.5) {
+      const candInput = toOpaqueHex(t.input, pageBg);
+      if (contrastRatio(fg, candInput) >= 4.5) {
+        cardBg = candInput;
+      }
+    }
+  }
+  if (!cardBg) {
+    cardBg = isLight ? mixHex(pageBg, "#ffffff", 0.75) : mixHex(pageBg, "#000000", 0.24);
+  }
+
+  const cardHeaderBg =
+    surface !== cardBg && contrastRatio(fg, surface) >= 4.2
+      ? surface
+      : mixHex(cardBg, fg, isLight ? 0.055 : 0.07);
+
+  const pHover = parseHexColor(t.hover);
+  let hover = pHover && pHover.a > 0.01 ? toOpaqueHex(t.hover, pageBg) : "";
+  if (!hover || contrastRatio(fg, hover) < 3.8 || contrastRatio(hover, pageBg) < 1.04) {
+    hover = mixHex(pageBg, fg, isLight ? 0.075 : 0.09);
+  }
+
+  const pSel = parseHexColor(t.selected ?? t.raised);
+  let selected = pSel && pSel.a > 0.01 ? toOpaqueHex(t.selected ?? t.raised, pageBg) : "";
+  if (!selected || contrastRatio(fg, selected) < 3.6 || contrastRatio(selected, pageBg) < 1.07) {
+    selected = mixHex(pageBg, fg, isLight ? 0.13 : 0.15);
+  }
+
+  let muted = ensureContrast(t.muted, pageBg, "#424856", "#a2aab8", 3.6);
+  muted = ensureContrast(muted, chrome, "#424856", "#a2aab8", 3.4);
+
+  let dim = ensureContrast(t.dim, pageBg, "#596070", "#858e9f", 2.9);
+  dim = ensureContrast(dim, chrome, "#596070", "#858e9f", 2.8);
+
+  const pBorder = parseHexColor(t.border);
+  let border = pBorder && pBorder.a > 0.02 ? toOpaqueHex(t.border, pageBg) : "";
+  if (!border || contrastRatio(border, pageBg) < 1.14) {
+    border = mixHex(pageBg, fg, isLight ? 0.18 : 0.16);
+  }
+  const borderStrong = mixHex(border, fg, isLight ? 0.24 : 0.22);
+
+  let accent = ensureContrast(t.accent, pageBg, "#1b57b8", "#5899ff", 3.1);
+  accent = ensureContrast(accent, hover, "#1b57b8", "#5899ff", 2.9);
+  const accentFg = ensureContrast(t.accent_foreground, accent, "#111318", "#ffffff", 4.5);
+
+  const done = ensureContrast(t.done, cardBg, "#157347", "#3fb97c", 3.0);
+  const doneTint = tintOver(done, cardBg, isLight ? 0.14 : 0.2);
+
+  const blocked = ensureContrast(t.blocked ?? t.ansi1, pageBg, "#c92a2a", "#f06565", 3.1);
+  const nodeBg = isLight ? cardBg : surface;
+  const accentTint = tintOver(accent, nodeBg, isLight ? 0.055 : 0.12);
+  const subgraphBg = mixHex(pageBg, fg, isLight ? 0.04 : 0.05);
+  const inlineBg = mixHex(pageBg, fg, isLight ? 0.065 : 0.085);
+
+  let selection = "";
+  const pSelection = parseHexColor(t.selection);
+  if (pSelection && pSelection.a >= 0.15) {
+    const candSel = toOpaqueHex(t.selection, pageBg);
+    if (candSel !== pageBg && contrastRatio(fg, candSel) >= 2.8) {
+      selection = candSel;
+    }
+  }
+  if (!selection) {
+    selection = tintOver(accent, pageBg, isLight ? 0.2 : 0.28);
+  }
+
+  const sig = [
+    isLight ? "L" : "D",
+    pageBg,
+    fg,
+    chrome,
+    surface,
+    cardBg,
+    cardHeaderBg,
+    hover,
+    selected,
+    inlineBg,
+    muted,
+    dim,
+    border,
+    accent,
+    done,
+    blocked,
+    selection,
+  ].join("|");
+
+  return {
+    __folioPalette: true,
+    isLight,
+    appearance: isLight ? "light" : "dark",
+    pageBg,
+    fg,
+    chrome,
+    surface,
+    cardBg,
+    cardHeaderBg,
+    hover,
+    selected,
+    inlineBg,
+    muted,
+    dim,
+    border,
+    borderStrong,
+    accent,
+    accentFg,
+    accentTint,
+    done,
+    doneTint,
+    blocked,
+    nodeBg,
+    subgraphBg,
+    selection,
+    sig,
+    shortHash: shortPaletteHash(sig),
+  };
+}
+
+export function buildGpuiBaseThemeSpec(paletteOrRaw, existingBaseTheme = null) {
+  const p = resolveFolioPalette(paletteOrRaw);
+  const numOr = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
+  const sp = existingBaseTheme?.spacing || {};
+  const rd = existingBaseTheme?.radius || {};
+  // Note: In gpui-base (shadcn-style ColorTokens), `accent`, `muted`, and `secondary`
+  // are neutral surface fills (used as backgrounds for inline `code`, blockquotes,
+  // table headers, and hovered items), NOT brand blue! Mapping `accent` to `p.accent`
+  // paints loud blue pills behind white text in TextView.markdown.
+  return {
+    appearance: p.isLight ? "light" : "dark",
+    tokens: {
+      colors: {
+        background: p.pageBg,
+        foreground: p.fg,
+        surface: p.cardBg,
+        surface_foreground: p.fg,
+        primary: p.accent,
+        primary_foreground: p.accentFg,
+        secondary: p.hover,
+        secondary_foreground: p.fg,
+        muted: p.inlineBg,
+        muted_foreground: p.muted,
+        accent: p.inlineBg,
+        accent_foreground: p.fg,
+        destructive: p.blocked,
+        destructive_foreground: ensureContrast("#ffffff", p.blocked, "#111318", "#ffffff", 4.5),
+        border: p.border,
+        input: p.border,
+        ring: p.borderStrong,
+        selection: p.selection,
+      },
+      spacing: {
+        xxs: numOr(sp.xxs, 2),
+        xs: numOr(sp.xs, 4),
+        sm: numOr(sp.sm, 8),
+        md: numOr(sp.md, 12),
+        lg: numOr(sp.lg, 16),
+        xl: numOr(sp.xl, 24),
+        xxl: numOr(sp.xxl, 32),
+      },
+      radius: {
+        none: numOr(rd.none, 0),
+        sm: numOr(rd.sm, 4),
+        md: numOr(rd.md, 6),
+        lg: numOr(rd.lg, 8),
+        xl: numOr(rd.xl, 12),
+        full: numOr(rd.full, 9999),
+      },
+    },
+  };
 }
 
 export function cleanMermaidLabel(raw) {
@@ -1709,12 +2074,12 @@ function buildEdgeLayers(edges, lifelines, W, H, scale, strokeColor, lifelineCol
   return layers;
 }
 
-function renderNodeElement(node, scale, t, idPrefix) {
+function renderNodeElement(node, scale, p, idPrefix) {
   const fontSize = Math.round(12.2 * scale * 10) / 10;
-  const nodeBg = t.surface ?? t.chrome ?? t.background;
-  const nodeBorder = t.input ?? t.border;
-  const accentBorder = t.accent ?? nodeBorder;
-  const accentTint = withAlphaSafe(t.accent, "1c", nodeBg);
+  const nodeBg = p.nodeBg;
+  const nodeBorder = p.borderStrong;
+  const accentBorder = p.accent;
+  const accentTint = p.accentTint;
 
   if (node.shape === "state_start") {
     return div()
@@ -1725,7 +2090,7 @@ function renderNodeElement(node, scale, t, idPrefix) {
       .w(node.w)
       .h(node.h)
       .rounded_full()
-      .bg(t.accent ?? t.foreground);
+      .bg(p.accent);
   }
 
   if (node.shape === "state_end") {
@@ -1739,11 +2104,11 @@ function renderNodeElement(node, scale, t, idPrefix) {
       .h(node.h)
       .rounded_full()
       .border(2)
-      .border_color(t.accent ?? t.foreground)
-      .bg(t.background)
+      .border_color(p.accent)
+      .bg(p.pageBg)
       .items_center()
       .justify_center()
-      .child(div().w(inner).h(inner).rounded_full().bg(t.accent ?? t.foreground));
+      .child(div().w(inner).h(inner).rounded_full().bg(p.accent));
   }
 
   const isDecision = node.shape === "diamond" || node.shape === "hexagon";
@@ -1779,28 +2144,29 @@ function renderNodeElement(node, scale, t, idPrefix) {
         div()
           .text_size(fontSize)
           .when(i === 0 && node.lines.length > 1, (el) => el.font_medium())
-          .text_color(t.foreground)
+          .text_color(p.fg)
           .whitespace_nowrap()
           .child(isDecision && i === 0 ? `◆ ${line}` : line)
       )
     );
 }
 
-export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
+export function renderMermaidDiagram(layout, themeOrPalette, idPrefix = "mmd") {
   if (!layout || !layout.ok) return null;
 
+  const p = resolveFolioPalette(themeOrPalette);
   const W = Math.max(120, layout.width);
   const H = Math.max(80, layout.height);
   const scale = layout.scale || 1;
-  const strokeColor = t.muted ?? t.foreground;
-  const lifelineColor = t.border ?? strokeColor;
-  const sgBg = withAlphaSafe(t.hover ?? t.surface, "55", t.chrome ?? t.background);
-  const lblBg = t.canvas ?? t.background;
+  const strokeColor = p.muted;
+  const lifelineColor = p.borderStrong;
+  const sgBg = p.subgraphBg;
+  const lblBg = p.pageBg;
   const smallFont = Math.round(10.8 * scale * 10) / 10;
 
   if (layout.kind === "sequence") {
-    const lifelines = layout.participants.map((p) => ({
-      x: p.cx,
+    const lifelines = layout.participants.map((pt) => ({
+      x: pt.cx,
       y1: layout.lifelineTop,
       y2: layout.lifelineBottom,
     }));
@@ -1817,7 +2183,7 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
         .rounded(Math.round(6 * scale))
         .border(1)
         .border_dashed()
-        .border_color(t.border)
+        .border_color(p.borderStrong)
         .bg(sgBg)
         .child(
           h_flex()
@@ -1830,33 +2196,33 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
                 .px(Math.round(5 * scale))
                 .py(1)
                 .rounded(3)
-                .bg(t.hover)
+                .bg(p.hover)
                 .text_size(Math.round(10 * scale))
                 .font_semibold()
-                .text_color(t.accent)
+                .text_color(p.accent)
                 .child(fr.kind)
             )
             .when(Boolean(fr.label), (el) =>
-              el.child(div().text_size(smallFont).text_color(t.muted).whitespace_nowrap().child(fr.label))
+              el.child(div().text_size(smallFont).text_color(p.muted).whitespace_nowrap().child(fr.label))
             )
         )
     );
 
     const headerBoxes = [];
-    for (const p of layout.participants) {
+    for (const pt of layout.participants) {
       headerBoxes.push(
         renderNodeElement(
           {
-            id: `top-${p.id}`,
-            lines: p.lines,
-            shape: p.actor ? "stadium" : "rect",
-            x: p.x,
-            y: p.topY,
-            w: p.w,
-            h: p.h,
+            id: `top-${pt.id}`,
+            lines: pt.lines,
+            shape: pt.actor ? "stadium" : "rect",
+            x: pt.x,
+            y: pt.topY,
+            w: pt.w,
+            h: pt.h,
           },
           scale,
-          t,
+          p,
           idPrefix
         )
       );
@@ -1864,16 +2230,16 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
         headerBoxes.push(
           renderNodeElement(
             {
-              id: `bot-${p.id}`,
-              lines: p.lines,
-              shape: p.actor ? "stadium" : "rect",
-              x: p.x,
+              id: `bot-${pt.id}`,
+              lines: pt.lines,
+              shape: pt.actor ? "stadium" : "rect",
+              x: pt.x,
               y: layout.lifelineBottom,
-              w: p.w,
-              h: p.h,
+              w: pt.w,
+              h: pt.h,
             },
             scale,
-            t,
+            p,
             idPrefix
           )
         );
@@ -1889,15 +2255,15 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
         .w(nt.w)
         .h(nt.h)
         .rounded(Math.round(5 * scale))
-        .bg(t.hover ?? t.surface)
+        .bg(p.hover)
         .border(1)
-        .border_color(t.accent ?? t.border)
+        .border_color(p.borderStrong)
         .items_center()
         .justify_center()
         .px(Math.round(8 * scale))
         .children(
           nt.lines.map((l) =>
-            div().text_size(smallFont).text_color(t.foreground).whitespace_nowrap().child(l)
+            div().text_size(smallFont).text_color(p.fg).whitespace_nowrap().child(l)
           )
         )
     );
@@ -1920,7 +2286,7 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
           .items_center()
           .children(
             e.labelLines.map((l) =>
-              div().text_size(smallFont).text_color(t.foreground).whitespace_nowrap().child(l)
+              div().text_size(smallFont).text_color(p.fg).whitespace_nowrap().child(l)
             )
           );
       });
@@ -1943,7 +2309,7 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
               div()
                 .text_size(Math.round(13.5 * scale))
                 .font_semibold()
-                .text_color(t.foreground)
+                .text_color(p.fg)
                 .child(layout.titleLines.join(" "))
             )
         )
@@ -1967,7 +2333,7 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
       .rounded(Math.round(8 * scale))
       .border(1)
       .border_dashed()
-      .border_color(t.border)
+      .border_color(p.borderStrong)
       .bg(sgBg)
       .px(Math.round(10 * scale))
       .py(Math.round(6 * scale))
@@ -1975,14 +2341,14 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
         div()
           .text_size(smallFont)
           .font_semibold()
-          .text_color(t.muted)
+          .text_color(p.muted)
           .whitespace_nowrap()
           .child(sg.title || sg.id)
       )
   );
 
   const edgeLayers = buildEdgeLayers(layout.edges, null, W, H, scale, strokeColor, lifelineColor);
-  const nodeBoxes = layout.nodes.map((n) => renderNodeElement(n, scale, t, idPrefix));
+  const nodeBoxes = layout.nodes.map((n) => renderNodeElement(n, scale, p, idPrefix));
   const edgeLabels = layout.edges
     .filter((e) => e.labelLines && e.labelLines.some((l) => l.length > 0))
     .map((e, idx) => {
@@ -1998,13 +2364,13 @@ export function renderMermaidDiagram(layout, t, idPrefix = "mmd") {
         .rounded(Math.round(4 * scale))
         .bg(lblBg)
         .border(1)
-        .border_color(t.border)
+        .border_color(p.border)
         .items_center()
         .justify_center()
         .px(Math.round(4 * scale))
         .children(
           e.labelLines.map((l) =>
-            div().text_size(smallFont).text_color(t.muted).whitespace_nowrap().child(l)
+            div().text_size(smallFont).text_color(p.fg).whitespace_nowrap().child(l)
           )
         );
     });

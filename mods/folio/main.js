@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
+import { h_flex, v_flex, TextView, set_theme } from "gpui-base";
 import {
   agents,
   checking,
@@ -23,9 +23,11 @@ import {
   parseMermaid,
   layoutMermaid,
   renderMermaidDiagram,
+  resolveFolioPalette,
+  buildGpuiBaseThemeSpec,
 } from "./mermaid.js";
 
-export const FOLIO_VERSION = "0.3.0";
+export const FOLIO_VERSION = "0.3.1";
 export const FOLIO_REPO_URL = "https://github.com/humertank0/herdr-folio";
 
 export const MAX_TURN_CHARS = 80000;
@@ -69,6 +71,7 @@ export function normalizeAgentKind(app, programKey) {
 
 let lastSplitSeedTerminal = "";
 let activeMermaidViewerState = null;
+let activeGpuiBaseThemeSig = "";
 
 export function resolvePaneAgentKind(pane, allAgents = [], allTerms = []) {
   if (!pane) return "";
@@ -3263,9 +3266,13 @@ export default class FolioReader extends View {
     this.viewerVpW = 0;
     this.viewerVpH = 0;
     this.viewerDrag = null;
+    this.pendingThemeSig = "";
+    this.failedThemeSig = "";
     this.handle = cx.focus_handle();
 
     if (checking()) return;
+
+    this.ensureGpuiBaseThemeSynced(cx, this.currentPalette(Boolean(props()?.overlay)));
 
     if (props()?.mermaidViewer) {
       this.handle.focus();
@@ -3277,6 +3284,74 @@ export default class FolioReader extends View {
     }
     this.refresh(cx, true);
     this.ensureProcessWatch(cx);
+  }
+
+  currentPalette(isOverlay = Boolean(props()?.overlay)) {
+    return resolveFolioPalette(theme(), {
+      isOverlay,
+      appearance: settings()?.appearance,
+    });
+  }
+
+  applyGpuiBaseThemeNow(cx, palette) {
+    if (typeof set_theme !== "function") return false;
+    try {
+      const existing = typeof cx?.theme === "function" ? cx.theme() : null;
+      set_theme(buildGpuiBaseThemeSpec(palette, existing));
+      activeGpuiBaseThemeSig = palette.sig;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  ensureGpuiBaseThemeSynced(cx, palette) {
+    if (checking() || this.closed || !palette) return;
+    let baseFg = "";
+    let baseAccent = "";
+    try {
+      const bt = typeof cx?.theme === "function" ? cx.theme() : null;
+      if (typeof bt?.foreground === "string") baseFg = bt.foreground.toLowerCase();
+      if (typeof bt?.accent === "string") baseAccent = bt.accent.toLowerCase();
+    } catch {}
+    const inSync =
+      activeGpuiBaseThemeSig === palette.sig &&
+      (!baseFg || baseFg === palette.fg.toLowerCase()) &&
+      (!baseAccent || baseAccent === palette.inlineBg.toLowerCase());
+    if (inSync || this.pendingThemeSig === palette.sig || this.failedThemeSig === palette.sig) {
+      return;
+    }
+
+    if (this.applyGpuiBaseThemeNow(cx, palette)) {
+      this.pendingThemeSig = "";
+      this.failedThemeSig = "";
+      return;
+    }
+
+    this.pendingThemeSig = palette.sig;
+    cx.spawn(async (cx2) => {
+      if (this.closed) return;
+      const latest = this.currentPalette(Boolean(props()?.overlay));
+      if (this.applyGpuiBaseThemeNow(cx2, latest)) {
+        this.pendingThemeSig = "";
+        this.failedThemeSig = "";
+        this.rev += 1;
+        cx2.notify();
+        return;
+      }
+      cx2.timer.after(1, (cx3) => {
+        if (this.closed) return;
+        const latest2 = this.currentPalette(Boolean(props()?.overlay));
+        this.pendingThemeSig = "";
+        if (this.applyGpuiBaseThemeNow(cx3, latest2)) {
+          this.failedThemeSig = "";
+          this.rev += 1;
+          cx3.notify();
+        } else {
+          this.failedThemeSig = latest2.sig;
+        }
+      });
+    });
   }
 
   async close() {
@@ -3961,7 +4036,7 @@ export default class FolioReader extends View {
     });
   }
 
-  pill(t, id, label, active, onClick) {
+  pill(p, id, label, active, onClick) {
     return h_flex()
       .id(id)
       .h(25)
@@ -3970,15 +4045,15 @@ export default class FolioReader extends View {
       .items_center()
       .cursor_pointer()
       .text_size(12)
-      .when(active, (el) => el.bg(t.selected))
-      .text_color(active ? t.foreground : t.muted)
-      .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
+      .when(active, (el) => el.bg(p.selected))
+      .text_color(active ? p.fg : p.muted)
+      .hover((s) => s.bg(active ? p.selected : p.hover).text_color(p.fg))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(onClick)
       .child(label);
   }
 
-  renderSessionPicker(t, agentLabel) {
+  renderSessionPicker(p, agentLabel) {
     const L = this.L();
     return v_flex()
       .id("folio-session-picker")
@@ -3987,8 +4062,8 @@ export default class FolioReader extends View {
       .gap(10)
       .rounded(8)
       .border(1)
-      .border_color(t.accent)
-      .bg(t.surface ?? t.chrome)
+      .border_color(p.accent)
+      .bg(p.surface)
       .child(
         h_flex()
           .items_center()
@@ -3997,12 +4072,12 @@ export default class FolioReader extends View {
             div()
               .text_size(12.5)
               .font_semibold()
-              .text_color(t.foreground)
+              .text_color(p.fg)
               .child(L.ambiguousTitle(agentLabel || "Agent"))
           )
           .when(Boolean(this.sessionId), (el) =>
             el.child(
-              this.pill(t, "btn-cancel-pick", L.cancelPick, false, (_e, cx) => {
+              this.pill(p, "btn-cancel-pick", L.cancelPick, false, (_e, cx) => {
                 this.pickingSession = false;
                 cx.notify();
               })
@@ -4021,12 +4096,12 @@ export default class FolioReader extends View {
             .gap(10)
             .rounded(6)
             .border(1)
-            .border_color(active ? t.accent : t.border)
-            .bg(active ? t.selected : t.background)
+            .border_color(active ? p.accent : p.border)
+            .bg(active ? p.selected : p.cardBg)
             .items_center()
             .justify_between()
             .cursor_pointer()
-            .hover((s) => s.bg(t.hover))
+            .hover((s) => s.bg(p.hover))
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => this.bindCandidateSession(cx, cand.uid))
             .child(
@@ -4038,23 +4113,23 @@ export default class FolioReader extends View {
                     .px(6)
                     .py(1)
                     .rounded(4)
-                    .bg(t.hover)
+                    .bg(p.hover)
                     .text_size(11)
                     .font_semibold()
-                    .text_color(t.accent)
+                    .text_color(p.accent)
                     .child(`#${shortId}`)
                 )
                 .child(
                   div()
                     .text_size(12.5)
-                    .text_color(t.foreground)
+                    .text_color(p.fg)
                     .child(String(cand.label || cand.id))
                 )
             )
             .child(
               div()
                 .text_size(11)
-                .text_color(t.dim)
+                .text_color(p.dim)
                 .child(String(cand.updated || ""))
             );
         })
@@ -4161,7 +4236,7 @@ export default class FolioReader extends View {
     return true;
   }
 
-  renderMermaidViewer(t, L, monoFont, ov) {
+  renderMermaidViewer(p, L, monoFont, ov) {
     const st = activeMermaidViewerState;
     const diagrams = st?.diagrams || [];
     const safeIdx = Math.max(0, Math.min(diagrams.length - 1, this.viewerIdx));
@@ -4173,7 +4248,7 @@ export default class FolioReader extends View {
     const zoomPct = `${Math.round(this.viewerZoom * 100)}%`;
     const copyKey = `mmd-viewer-copy-${safeIdx}`;
     const isCopied = this.copiedKey === copyKey;
-    const doneTint = withAlpha(t.done, "28", t.selected);
+    const doneTint = p.doneTint;
 
     const switchDiagramIdx = (nextIdx, cx2) => {
       this.viewerIdx = nextIdx;
@@ -4207,10 +4282,10 @@ export default class FolioReader extends View {
       .id("folio-mermaid-viewer-root")
       .size_full()
       .min_h(0)
-      .bg(t.canvas ?? t.background)
-      .text_color(t.foreground)
+      .bg(p.pageBg)
+      .text_color(p.fg)
       .when(currentKind === "window", (el) =>
-        el.rounded(10).border(1).border_color(t.border).overflow_hidden()
+        el.rounded(10).border(1).border_color(p.border).overflow_hidden()
       )
       .track_focus(this.handle)
       .on_key_down((e, cx2) => {
@@ -4269,9 +4344,9 @@ export default class FolioReader extends View {
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(p.chrome)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(p.border)
           .child(
             h_flex()
               .gap(7)
@@ -4283,10 +4358,10 @@ export default class FolioReader extends View {
                     .px(6)
                     .py(1)
                     .rounded(4)
-                    .bg(t.hover)
+                    .bg(p.hover)
                     .text_size(11)
                     .font_semibold()
-                    .text_color(t.accent)
+                    .text_color(p.accent)
                     .child(`#${currentDiag.index}`)
                 )
               )
@@ -4294,20 +4369,20 @@ export default class FolioReader extends View {
                 el
                   .child(
                     safeIdx > 0
-                      ? this.pill(t, "mmd-prev", "◀", false, (_e, cx2) => switchDiagramIdx(safeIdx - 1, cx2))
-                      : h_flex().h(25).px(6).items_center().text_size(12).text_color(t.dim).child("◀")
+                      ? this.pill(p, "mmd-prev", "◀", false, (_e, cx2) => switchDiagramIdx(safeIdx - 1, cx2))
+                      : h_flex().h(25).px(6).items_center().text_size(12).text_color(p.dim).child("◀")
                   )
                   .child(
                     div()
                       .px(3)
                       .text_size(11.5)
-                      .text_color(t.muted)
+                      .text_color(p.muted)
                       .child(`${safeIdx + 1}/${diagrams.length}`)
                   )
                   .child(
                     safeIdx + 1 < diagrams.length
-                      ? this.pill(t, "mmd-next", "▶", false, (_e, cx2) => switchDiagramIdx(safeIdx + 1, cx2))
-                      : h_flex().h(25).px(6).items_center().text_size(12).text_color(t.dim).child("▶")
+                      ? this.pill(p, "mmd-next", "▶", false, (_e, cx2) => switchDiagramIdx(safeIdx + 1, cx2))
+                      : h_flex().h(25).px(6).items_center().text_size(12).text_color(p.dim).child("▶")
                   )
               )
           )
@@ -4318,13 +4393,13 @@ export default class FolioReader extends View {
               .when(parsed.ok, (el) =>
                 el
                   .child(
-                    this.pill(t, "mmd-v-tab-preview", L.mmdPreview, this.viewerTab === "preview", (_e, cx2) => {
+                    this.pill(p, "mmd-v-tab-preview", L.mmdPreview, this.viewerTab === "preview", (_e, cx2) => {
                       this.viewerTab = "preview";
                       cx2.notify();
                     })
                   )
                   .child(
-                    this.pill(t, "mmd-v-tab-code", L.mmdCode, this.viewerTab === "code", (_e, cx2) => {
+                    this.pill(p, "mmd-v-tab-code", L.mmdCode, this.viewerTab === "code", (_e, cx2) => {
                       this.viewerTab = "code";
                       cx2.notify();
                     })
@@ -4334,22 +4409,22 @@ export default class FolioReader extends View {
                 el
                   .child(div().w(6))
                   .child(
-                    this.pill(t, "mmd-zoom-out", "−", false, (_e, cx2) => {
+                    this.pill(p, "mmd-zoom-out", "−", false, (_e, cx2) => {
                       if (this.zoomViewerAround(this.viewerZoom - 0.15)) cx2.notify();
                     })
                   )
                   .child(
-                    this.pill(t, "mmd-zoom-reset", zoomPct, this.viewerZoom !== 1.0, (_e, cx2) => {
+                    this.pill(p, "mmd-zoom-reset", zoomPct, this.viewerZoom !== 1.0, (_e, cx2) => {
                       resetViewAndCenter(cx2);
                     })
                   )
                   .child(
-                    this.pill(t, "mmd-zoom-in", "+", false, (_e, cx2) => {
+                    this.pill(p, "mmd-zoom-in", "+", false, (_e, cx2) => {
                       if (this.zoomViewerAround(this.viewerZoom + 0.15)) cx2.notify();
                     })
                   )
                   .child(
-                    this.pill(t, "mmd-pan-center", L.mmdCenter, false, (_e, cx2) => {
+                    this.pill(p, "mmd-pan-center", L.mmdCenter, false, (_e, cx2) => {
                       this.centerViewerOnLayout(laidOut);
                       cx2.notify();
                     })
@@ -4362,7 +4437,7 @@ export default class FolioReader extends View {
               .items_center()
               .child(
                 this.pill(
-                  t,
+                  p,
                   "mmd-switch-win-kind",
                   currentKind === "window" ? L.mmdLargeWin : L.mmdFloatWin,
                   false,
@@ -4411,16 +4486,16 @@ export default class FolioReader extends View {
                     .items_center()
                     .cursor_pointer()
                     .text_size(11.5)
-                    .bg(isCopied ? doneTint : t.hover)
-                    .text_color(isCopied ? t.done : t.foreground)
-                    .hover((s) => s.bg(t.selected))
+                    .bg(isCopied ? doneTint : p.hover)
+                    .text_color(isCopied ? p.done : p.fg)
+                    .hover((s) => s.bg(p.selected))
                     .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
                     .on_click((_e, cx2) => this.copyText(cx2, copyKey, currentDiag.code))
                     .child(isCopied ? L.copied : L.copy)
                 )
               )
               .child(
-                this.pill(t, "mmd-viewer-close", "✕", false, () => {
+                this.pill(p, "mmd-viewer-close", "✕", false, () => {
                   if (ov) closeOverlay(ov);
                 })
               )
@@ -4526,7 +4601,7 @@ export default class FolioReader extends View {
                   .absolute()
                   .left(this.viewerPanX)
                   .top(this.viewerPanY)
-                  .child(renderMermaidDiagram(laidOut, t, `viewer-${safeIdx}`))
+                  .child(renderMermaidDiagram(laidOut, p, `viewer-${safeIdx}`))
               )
             )
         )
@@ -4548,11 +4623,11 @@ export default class FolioReader extends View {
                   .gap(2)
                   .rounded(8)
                   .border(1)
-                  .border_color(t.border)
-                  .bg(t.background)
+                  .border_color(p.border)
+                  .bg(p.cardBg)
                   .font_family(monoFont)
                   .text_size(12.8)
-                  .text_color(t.foreground)
+                  .text_color(p.fg)
                   .children(
                     currentDiag.code.split("\n").slice(0, MAX_CODE_CARD_LINES).map((line) =>
                       div()
@@ -4571,11 +4646,11 @@ export default class FolioReader extends View {
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(p.chrome)
           .border_t(1)
-          .border_color(t.border)
+          .border_color(p.border)
           .text_size(11)
-          .text_color(t.dim)
+          .text_color(p.dim)
           .child(L.mmdViewerHint)
           .child(div().child(st?.sourceLabel || ""))
       );
@@ -4585,7 +4660,7 @@ export default class FolioReader extends View {
   // - Never creates more than `lineLimit` GPUI elements or renders >4,000 chars per line
   // - Primary Copy button ALWAYS copies the exact displayed string (`shownCode`)
   // - If truncated by UI safety caps, shows an explicit warning banner and a separate `Copy all` button
-  renderCodeCard(t, seg, turnKey, monoFont, lineLimit, allMermaidSegs = []) {
+  renderCodeCard(p, seg, turnKey, monoFont, lineLimit, allMermaidSegs = []) {
     const L = this.L();
     const keyMain = `${turnKey}-code-${seg.index}`;
     const keyFull = `${turnKey}-full-${seg.index}`;
@@ -4607,7 +4682,7 @@ export default class FolioReader extends View {
     } = plan;
 
     const hasContinuation = !isCardTruncated && /\\\s*\n|`\s*\n/.test(shownCode);
-    const doneTint = withAlpha(t.done, "28", t.selected);
+    const doneTint = p.doneTint;
 
     const isMmd = isMermaidLang(seg.lang);
     const parsedMmd = isMmd && !isFolded ? this.getCachedMermaid(cleanCode) : null;
@@ -4629,8 +4704,8 @@ export default class FolioReader extends View {
         .w_full()
         .rounded(8)
         .border(1)
-        .border_color(copied || copiedFull ? t.done : t.border)
-        .bg(t.background)
+        .border_color(copied || copiedFull ? p.done : p.border)
+        .bg(p.cardBg)
         .overflow_hidden()
         .child(
           h_flex()
@@ -4638,9 +4713,9 @@ export default class FolioReader extends View {
             .px(10)
             .items_center()
             .justify_between()
-            .bg(t.surface ?? t.chrome)
+            .bg(p.cardHeaderBg)
             .border_b(1)
-            .border_color(t.border)
+            .border_color(p.border)
             .child(
               h_flex()
                 .gap(8)
@@ -4650,9 +4725,9 @@ export default class FolioReader extends View {
                     .px(5)
                     .py(1)
                     .rounded(4)
-                    .bg(t.hover)
+                    .bg(p.hover)
                     .text_size(11)
-                    .text_color(t.accent)
+                    .text_color(p.accent)
                     .font_semibold()
                     .child(`#${seg.index}`)
                 )
@@ -4660,10 +4735,10 @@ export default class FolioReader extends View {
                   div()
                     .text_size(11.5)
                     .font_semibold()
-                    .text_color(t.muted)
+                    .text_color(p.muted)
                     .child((seg.lang || "code").toUpperCase())
                 )
-                .child(div().text_size(11).text_color(t.dim).child(L.lines(totalLines)))
+                .child(div().text_size(11).text_color(p.dim).child(L.lines(totalLines)))
             )
             .child(
               h_flex()
@@ -4676,9 +4751,9 @@ export default class FolioReader extends View {
                         .gap(2)
                         .p(2)
                         .rounded(6)
-                        .bg(t.background)
+                        .bg(p.cardBg)
                         .border(1)
-                        .border_color(t.border)
+                        .border_color(p.border)
                         .child(
                           h_flex()
                             .id(`btn-mmd-prev-${keyMain}`)
@@ -4688,8 +4763,8 @@ export default class FolioReader extends View {
                             .items_center()
                             .cursor_pointer()
                             .text_size(11)
-                            .when(showingMmdPreview, (b) => b.bg(t.selected).text_color(t.foreground).font_medium())
-                            .when(!showingMmdPreview, (b) => b.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+                            .when(showingMmdPreview, (b) => b.bg(p.selected).text_color(p.fg).font_medium())
+                            .when(!showingMmdPreview, (b) => b.text_color(p.muted).hover((s) => s.text_color(p.fg)))
                             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                             .on_click((_e, cx) => {
                               this.mermaidCardMode.set(keyMain, "preview");
@@ -4706,8 +4781,8 @@ export default class FolioReader extends View {
                             .items_center()
                             .cursor_pointer()
                             .text_size(11)
-                            .when(!showingMmdPreview, (b) => b.bg(t.selected).text_color(t.foreground).font_medium())
-                            .when(showingMmdPreview, (b) => b.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+                            .when(!showingMmdPreview, (b) => b.bg(p.selected).text_color(p.fg).font_medium())
+                            .when(showingMmdPreview, (b) => b.text_color(p.muted).hover((s) => s.text_color(p.fg)))
                             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                             .on_click((_e, cx) => {
                               this.mermaidCardMode.set(keyMain, "code");
@@ -4725,9 +4800,9 @@ export default class FolioReader extends View {
                         .items_center()
                         .cursor_pointer()
                         .text_size(11.5)
-                        .bg(t.hover)
-                        .text_color(t.accent)
-                        .hover((s) => s.bg(t.selected))
+                        .bg(p.hover)
+                        .text_color(p.accent)
+                        .hover((s) => s.bg(p.selected))
                         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                         .on_click(() => this.openMermaidViewer(seg.index, allMermaidSegs, "dialog"))
                         .child(L.mmdExpand)
@@ -4743,9 +4818,9 @@ export default class FolioReader extends View {
                       .items_center()
                       .cursor_pointer()
                       .text_size(11.5)
-                      .bg(copiedOne ? doneTint : t.hover)
-                      .text_color(copiedOne ? t.done : t.muted)
-                      .hover((s) => s.bg(t.selected).text_color(t.foreground))
+                      .bg(copiedOne ? doneTint : p.hover)
+                      .text_color(copiedOne ? p.done : p.muted)
+                      .hover((s) => s.bg(p.selected).text_color(p.fg))
                       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                       .on_click((_e, cx) => {
                         const one = shownCode.replace(/\s*[\\`]\s*\n\s*/g, " ").trim();
@@ -4764,9 +4839,9 @@ export default class FolioReader extends View {
                       .items_center()
                       .cursor_pointer()
                       .text_size(11.5)
-                      .bg(copiedFull ? doneTint : t.hover)
-                      .text_color(copiedFull ? t.done : t.muted)
-                      .hover((s) => s.bg(t.selected).text_color(t.foreground))
+                      .bg(copiedFull ? doneTint : p.hover)
+                      .text_color(copiedFull ? p.done : p.muted)
+                      .hover((s) => s.bg(p.selected).text_color(p.fg))
                       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                       .on_click((_e, cx) => this.copyText(cx, keyFull, cleanCode))
                       .child(copiedFull ? L.copiedFull : L.copyFull(totalLines))
@@ -4783,11 +4858,11 @@ export default class FolioReader extends View {
                       .cursor_pointer()
                       .text_size(12)
                       .font_medium()
-                      .bg(copied ? doneTint : t.hover)
+                      .bg(copied ? doneTint : p.hover)
                       .border(1)
-                      .border_color(copied ? t.done : t.border)
-                      .text_color(copied ? t.done : t.foreground)
-                      .hover((s) => s.bg(t.selected))
+                      .border_color(copied ? p.done : p.border)
+                      .text_color(copied ? p.done : p.fg)
+                      .hover((s) => s.bg(p.selected))
                       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                       .on_click((_e, cx) => this.copyText(cx, keyMain, shownCode))
                       .child(
@@ -4813,7 +4888,7 @@ export default class FolioReader extends View {
               .w_full()
               .h(inlineCanvasH)
               .overflow_hidden()
-              .bg(t.canvas ?? t.background)
+              .bg(p.pageBg)
               .when(!isInlineDragging, (b) => b.cursor_grab())
               .when(isInlineDragging, (b) => b.cursor_grabbing())
               .on_mouse_down("left", (e, cx) => {
@@ -4864,7 +4939,7 @@ export default class FolioReader extends View {
                   .absolute()
                   .left(inlinePan.x)
                   .top(inlinePan.y)
-                  .child(renderMermaidDiagram(inlineMmdLayout, t, keyMain))
+                  .child(renderMermaidDiagram(inlineMmdLayout, p, keyMain))
               )
           );
         })
@@ -4873,11 +4948,11 @@ export default class FolioReader extends View {
             div()
               .px(12)
               .py(5)
-              .bg(t.hover)
+              .bg(p.hover)
               .border_b(1)
-              .border_color(t.border)
+              .border_color(p.border)
               .text_size(11)
-              .text_color(t.dim)
+              .text_color(p.dim)
               .child(L.mmdUnsupported)
           )
         )
@@ -4892,7 +4967,7 @@ export default class FolioReader extends View {
               .gap(2)
               .font_family(monoFont)
               .text_size(12.8)
-              .text_color(t.foreground)
+              .text_color(p.fg)
               .children(
                 shownLines.map((line) =>
                   div()
@@ -4907,11 +4982,11 @@ export default class FolioReader extends View {
             div()
               .px(12)
               .py(6)
-              .bg(t.surface ?? t.chrome)
+              .bg(p.cardHeaderBg)
               .border_t(isFolded ? 0 : 1)
-              .border_color(t.border)
+              .border_color(p.border)
               .text_size(11)
-              .text_color(t.muted)
+              .text_color(p.muted)
               .child(
                 isFolded
                   ? L.cardFoldedBanner(totalLines)
@@ -4925,14 +5000,15 @@ export default class FolioReader extends View {
   }
 
   render(cx) {
-    const t = theme();
-    const L = this.L();
-    const monoFont = String(settings()?.font || "Cascadia Code");
     const ov = props()?.overlay;
     const isOverlay = Boolean(ov);
+    const p = this.currentPalette(isOverlay);
+    this.ensureGpuiBaseThemeSynced(cx, p);
+    const L = this.L();
+    const monoFont = String(settings()?.font || "Cascadia Code");
 
     if (props()?.mermaidViewer) {
-      return this.renderMermaidViewer(t, L, monoFont, ov);
+      return this.renderMermaidViewer(p, L, monoFont, ov);
     }
 
     let liveAgentKind = "";
@@ -4995,7 +5071,7 @@ export default class FolioReader extends View {
     const hotkeyShownCodes = new Map();
     const renderedSegmentNodes = visibleSegments.map((seg, idx) => {
       if (seg.kind === "code") {
-        const built = this.renderCodeCard(t, seg, turnKey, monoFont, remainingLines, mermaidSegments);
+        const built = this.renderCodeCard(p, seg, turnKey, monoFont, remainingLines, mermaidSegments);
         remainingLines = Math.max(0, remainingLines - built.usedLines);
         if (built.usedLines > 0) {
           hotkeyShownCodes.set(seg.index, built.shownCode);
@@ -5003,14 +5079,17 @@ export default class FolioReader extends View {
         return built.element;
       }
       return div()
-        .id(`prose-${turnKey}-${idx}`)
+        .id(`prose-${turnKey}-${p.shortHash}-${idx}`)
         .w_full()
         .px(2)
         .child(
-          TextView.markdown(`tv-md-${this.sessionUid || "session"}-${this.turnIdx}-${this.rev}-${idx}`, seg.text)
+          TextView.markdown(
+            `tv-md-${this.sessionUid || "session"}-${p.shortHash}-${this.turnIdx}-${this.rev}-${idx}`,
+            seg.text
+          )
             .selectable(true)
             .raw_html(false)
-            .text_color(t.foreground)
+            .text_color(p.fg)
         );
     });
 
@@ -5041,8 +5120,8 @@ export default class FolioReader extends View {
       .id("folio-reader-root")
       .size_full()
       .min_h(0)
-      .bg(t.canvas ?? t.background)
-      .text_color(t.foreground)
+      .bg(p.pageBg)
+      .text_color(p.fg)
       .track_focus(this.handle)
       .on_key_down((e, cx2) => {
         if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.platform) {
@@ -5079,9 +5158,9 @@ export default class FolioReader extends View {
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(p.chrome)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(p.border)
           .child(
             h_flex()
               .gap(6)
@@ -5089,7 +5168,7 @@ export default class FolioReader extends View {
               .child(div().text_size(13).font_semibold().child(L.title))
               .child(
                 canSwitchSession
-                  ? this.pill(t, "btn-session-switch", sourceBadgeText, this.pickingSession, (_e, cx2) => {
+                  ? this.pill(p, "btn-session-switch", sourceBadgeText, this.pickingSession, (_e, cx2) => {
                       this.pickingSession = !this.pickingSession;
                       cx2.notify();
                     })
@@ -5097,9 +5176,9 @@ export default class FolioReader extends View {
                       .px(7)
                       .py(2)
                       .rounded(5)
-                      .bg(t.hover)
+                      .bg(p.hover)
                       .text_size(11)
-                      .text_color(t.muted)
+                      .text_color(p.muted)
                       .child(sourceBadgeText)
               )
           )
@@ -5108,7 +5187,7 @@ export default class FolioReader extends View {
               .gap(4)
               .items_center()
               .child(
-                this.pill(t, "mode-markdown", L.full, this.mode === "markdown", (_e, cx2) => {
+                this.pill(p, "mode-markdown", L.full, this.mode === "markdown", (_e, cx2) => {
                   const fromTerm = this.mode === "terminal";
                   this.mode = "markdown";
                   if (fromTerm || (!this.turns.length && !this.pickingSession)) {
@@ -5119,7 +5198,7 @@ export default class FolioReader extends View {
                 })
               )
               .child(
-                this.pill(t, "mode-codes", L.codes(codeSegments.length), this.mode === "codes", (_e, cx2) => {
+                this.pill(p, "mode-codes", L.codes(codeSegments.length), this.mode === "codes", (_e, cx2) => {
                   const fromTerm = this.mode === "terminal";
                   this.mode = "codes";
                   if (fromTerm || (!this.turns.length && !this.pickingSession)) {
@@ -5138,12 +5217,12 @@ export default class FolioReader extends View {
                 el
                   .child(
                     canGoOlder
-                      ? this.pill(t, "prev-turn", "◀", false, (_e, cx2) => {
+                      ? this.pill(p, "prev-turn", "◀", false, (_e, cx2) => {
                           this.turnIdx += 1;
                           this.rev += 1;
                           cx2.notify();
                         })
-                      : h_flex().id("prev-turn").h(25).px(7).items_center().text_size(12).text_color(t.dim).child("◀")
+                      : h_flex().id("prev-turn").h(25).px(7).items_center().text_size(12).text_color(p.dim).child("◀")
                   )
                   .child(
                     canGoNewer
@@ -5155,8 +5234,8 @@ export default class FolioReader extends View {
                           .items_center()
                           .cursor_pointer()
                           .text_size(11.5)
-                          .text_color(t.muted)
-                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .text_color(p.muted)
+                          .hover((s) => s.bg(p.hover).text_color(p.fg))
                           .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
                           .on_click((_e, cx2) => {
                             this.turnIdx = 0;
@@ -5168,25 +5247,25 @@ export default class FolioReader extends View {
                           .id("turn-counter")
                           .px(4)
                           .text_size(11.5)
-                          .text_color(t.dim)
+                          .text_color(p.dim)
                           .child(`${displayNum}/${totalTurns}${turnTime ? ` · ${turnTime}` : ""}`)
                   )
                   .child(
                     canGoNewer
-                      ? this.pill(t, "next-turn", "▶", false, (_e, cx2) => {
+                      ? this.pill(p, "next-turn", "▶", false, (_e, cx2) => {
                           this.turnIdx -= 1;
                           this.rev += 1;
                           cx2.notify();
                         })
-                      : h_flex().id("next-turn").h(25).px(7).items_center().text_size(12).text_color(t.dim).child("▶")
+                      : h_flex().id("next-turn").h(25).px(7).items_center().text_size(12).text_color(p.dim).child("▶")
                   )
               )
               .when(totalTurns === 1 && Boolean(turnTime) && this.mode !== "terminal", (el) =>
-                el.child(div().px(4).text_size(11.5).text_color(t.dim).child(turnTime))
+                el.child(div().px(4).text_size(11.5).text_color(p.dim).child(turnTime))
               )
               .when(this.mode === "terminal", (el) =>
                 el.child(
-                  this.pill(t, "btn-exit-term", L.backToSession, false, (_e, cx2) => {
+                  this.pill(p, "btn-exit-term", L.backToSession, false, (_e, cx2) => {
                     this.mode = "markdown";
                     this.refresh(cx2, true);
                   })
@@ -5194,16 +5273,16 @@ export default class FolioReader extends View {
               )
               .when(Boolean(current && !current.rawCodeOnly), (el) =>
                 el.child(
-                  this.pill(t, "btn-copy-md", copiedAllMd ? L.copiedMd : L.copyMd, copiedAllMd, (_e, cx2) => {
+                  this.pill(p, "btn-copy-md", copiedAllMd ? L.copiedMd : L.copyMd, copiedAllMd, (_e, cx2) => {
                     this.copyText(cx2, copyMdKey, current.text);
                   })
                 )
               )
-              .child(this.pill(t, "btn-refresh", "↻", false, (_e, cx2) => this.refresh(cx2, true)))
+              .child(this.pill(p, "btn-refresh", "↻", false, (_e, cx2) => this.refresh(cx2, true)))
               .when(isOverlay, (el) =>
                 el
                   .child(
-                    this.pill(t, "btn-dock", L.split, false, () => {
+                    this.pill(p, "btn-dock", L.split, false, () => {
                       lastSplitSeedTerminal =
                         liveTarget?.agentKind && liveTarget?.terminal ? liveTarget.terminal : "";
                       if (ov) closeOverlay(ov);
@@ -5220,7 +5299,7 @@ export default class FolioReader extends View {
                     })
                   )
                   .child(
-                    this.pill(t, "btn-close", "✕", false, () => {
+                    this.pill(p, "btn-close", "✕", false, () => {
                       if (ov) closeOverlay(ov);
                     })
                   )
@@ -5237,7 +5316,7 @@ export default class FolioReader extends View {
           .py(14)
           .gap(12)
           .when(this.pickingSession && this.sessionCandidates.length > 0, (el) =>
-            el.child(this.renderSessionPicker(t, liveAgentKind))
+            el.child(this.renderSessionPicker(p, liveAgentKind))
           )
           .when(Boolean(this.error), (el) =>
             el.child(
@@ -5245,8 +5324,10 @@ export default class FolioReader extends View {
                 .p(12)
                 .gap(10)
                 .rounded(8)
-                .bg(t.hover)
-                .child(div().text_size(12.5).text_color(t.muted).child(this.error))
+                .border(1)
+                .border_color(p.border)
+                .bg(p.surface)
+                .child(div().text_size(12.5).text_color(p.muted).child(this.error))
                 .when(canFallbackTerm, (inner) =>
                   inner.child(
                     h_flex().child(
@@ -5257,12 +5338,12 @@ export default class FolioReader extends View {
                         .rounded(6)
                         .items_center()
                         .cursor_pointer()
-                        .bg(t.background)
+                        .bg(p.cardBg)
                         .border(1)
-                        .border_color(t.border)
+                        .border_color(p.border)
                         .text_size(12)
-                        .text_color(t.foreground)
-                        .hover((s) => s.bg(t.selected))
+                        .text_color(p.fg)
+                        .hover((s) => s.bg(p.selected))
                         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
                         .on_click((_e, cx2) => {
                           this.mode = "terminal";
@@ -5279,7 +5360,7 @@ export default class FolioReader extends View {
               div()
                 .p(12)
                 .text_size(12.5)
-                .text_color(t.dim)
+                .text_color(p.dim)
                 .child(this.mode === "codes" ? L.noCodeInTurn : L.empty)
             )
           )
@@ -5292,11 +5373,11 @@ export default class FolioReader extends View {
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(p.chrome)
           .border_t(1)
-          .border_color(t.border)
+          .border_color(p.border)
           .text_size(11)
-          .text_color(t.dim)
+          .text_color(p.dim)
           .child(L.hint)
           .child(
             h_flex()
@@ -5313,16 +5394,16 @@ export default class FolioReader extends View {
                   .rounded(4)
                   .cursor_pointer()
                   .when(this.updateState === "available", (el) =>
-                    el.bg(t.hover).text_color(t.accent).font_medium()
+                    el.bg(p.hover).text_color(p.accent).font_medium()
                   )
                   .when(this.updateState === "latest" || this.updateState === "copied", (el) =>
-                    el.text_color(t.done)
+                    el.text_color(p.done)
                   )
                   .when(this.updateState === "checking" || this.updateState === "error", (el) =>
-                    el.text_color(t.muted)
+                    el.text_color(p.muted)
                   )
-                  .when(this.updateState === "idle", (el) => el.text_color(t.dim))
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .when(this.updateState === "idle", (el) => el.text_color(p.dim))
+                  .hover((s) => s.bg(p.hover).text_color(p.fg))
                   .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
                   .on_click((_e, cx2) => this.onVersionClick(cx2))
                   .child(
@@ -5346,8 +5427,8 @@ export default class FolioReader extends View {
                   .py(1)
                   .rounded(4)
                   .cursor_pointer()
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .text_color(p.muted)
+                  .hover((s) => s.bg(p.hover).text_color(p.fg))
                   .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
                   .on_click((_e, cx2) => this.toggleLang(cx2))
                   .child(L.langBtn)
