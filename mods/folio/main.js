@@ -26,12 +26,19 @@ import {
   resolveFolioPalette,
   buildGpuiBaseThemeSpec,
 } from "./mermaid.js";
+import {
+  parseLatexMath,
+  renderMathExpression,
+  splitProseForMath,
+  renderRichMathBlock,
+  resolveMathFont,
+} from "./math.js";
 
-export const FOLIO_VERSION = "0.3.2";
+export const FOLIO_VERSION = "0.3.3";
 export const FOLIO_REPO_URL = "https://github.com/humertank0/herdr-folio";
 
 export const MAX_TURN_CHARS = 80000;
-export const MAX_SEGMENTS = 60;
+export const MAX_SEGMENTS = 120;
 export const MAX_CODE_CARD_LINES = 400;
 export const MAX_TOTAL_CODE_LINES = 800;
 export const MAX_CODE_LINE_CHARS = 4000;
@@ -941,6 +948,10 @@ const I18N = {
     prevTurnTip: "Older reply ([)",
     nextTurnTip: "Newer reply (])",
     jumpLatestTip: "Jump to latest reply",
+    mathCopy: "Copy TeX",
+    mathCopied: "✓ TeX",
+    mathSource: "TeX",
+    mathPreview: "Preview",
   },
   zh: {
     title: "Folio",
@@ -1003,6 +1014,10 @@ const I18N = {
     prevTurnTip: "上一条回复 ([)",
     nextTurnTip: "下一条回复 (])",
     jumpLatestTip: "回到最新一条回复",
+    mathCopy: "复制 TeX",
+    mathCopied: "✓ 已复制",
+    mathSource: "源码",
+    mathPreview: "公式",
   },
 };
 
@@ -3090,6 +3105,27 @@ export function normalizeMarkdownForView(raw) {
   return text;
 }
 
+const MAX_MATH_BLOCK_LINES = 60;
+
+function findDisplayMathClose(lines, startIdx, closeToken) {
+  const limit = Math.min(lines.length, startIdx + MAX_MATH_BLOCK_LINES);
+  for (let j = startIdx; j < limit; j++) {
+    const ln = lines[j];
+    // Never swallow a code fence or top-level Markdown heading if a math block was left unclosed
+    if (/^\s*(?:`{3,}|~{3,})/.test(ln) || /^ {0,3}#{1,6}[ \t]+\S/.test(ln)) {
+      return -1;
+    }
+    if (closeToken === "\\]") {
+      const m = /^(.*?)\\\]\s*$/.exec(ln);
+      if (m) return { endIdx: j, beforeClose: m[1] };
+    } else {
+      const m = /^(.*?)\$\$\s*$/.exec(ln);
+      if (m) return { endIdx: j, beforeClose: m[1] };
+    }
+  }
+  return -1;
+}
+
 export function splitMarkdown(md, truncatedNotice = "", preTruncated = false) {
   let cleaned = sanitizeText(md);
   const wasTruncated = Boolean(preTruncated) || cleaned.length > MAX_TURN_CHARS;
@@ -3106,6 +3142,7 @@ export function splitMarkdown(md, truncatedNotice = "", preTruncated = false) {
   let fenceLang = "";
   let codeLines = [];
   let codeIndex = 0;
+  let mathIndex = 0;
 
   const flushProse = () => {
     const txt = normalizeMarkdownForView(prose.join("\n")).trim();
@@ -3113,7 +3150,8 @@ export function splitMarkdown(md, truncatedNotice = "", preTruncated = false) {
     prose = [];
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (segments.length >= MAX_SEGMENTS) {
       prose.push(line);
       continue;
@@ -3130,6 +3168,69 @@ export function splitMarkdown(md, truncatedNotice = "", preTruncated = false) {
         codeLines = [];
         continue;
       }
+
+      // Single-line display math: \[ ... \] or $$ ... $$
+      const singleBracket = /^\s*\\\[(.+?)\\\]\s*$/.exec(line);
+      if (singleBracket && !singleBracket[1].includes("\\[") && !singleBracket[1].includes("\\]")) {
+        const tex = singleBracket[1].trim();
+        if (tex) {
+          flushProse();
+          mathIndex += 1;
+          segments.push({ kind: "math", index: mathIndex, tex });
+          continue;
+        }
+      }
+      const singleDollar = /^\s*\$\$(.+?)\$\$\s*$/.exec(line);
+      if (singleDollar && !singleDollar[1].includes("$$")) {
+        const tex = singleDollar[1].trim();
+        if (tex) {
+          flushProse();
+          mathIndex += 1;
+          segments.push({ kind: "math", index: mathIndex, tex });
+          continue;
+        }
+      }
+
+      // Multi-line display math: \[ ... \n ... \]
+      const openBracket = /^\s*\\\[(.*)$/.exec(line);
+      if (openBracket && !openBracket[1].includes("\\]")) {
+        const found = findDisplayMathClose(lines, i + 1, "\\]");
+        if (found !== -1) {
+          const bodyLines = [];
+          if (openBracket[1].trim()) bodyLines.push(openBracket[1]);
+          for (let j = i + 1; j < found.endIdx; j++) bodyLines.push(lines[j]);
+          if (found.beforeClose.trim()) bodyLines.push(found.beforeClose);
+          const tex = bodyLines.join("\n").trim();
+          if (tex) {
+            flushProse();
+            mathIndex += 1;
+            segments.push({ kind: "math", index: mathIndex, tex });
+            i = found.endIdx;
+            continue;
+          }
+        }
+      }
+
+      // Multi-line display math: $$ ... \n ... $$
+      const openDollar = /^\s*\$\$(.*)$/.exec(line);
+      if (openDollar && !openDollar[1].includes("$$")) {
+        const found = findDisplayMathClose(lines, i + 1, "$$");
+        if (found !== -1) {
+          const bodyLines = [];
+          if (openDollar[1].trim()) bodyLines.push(openDollar[1]);
+          for (let j = i + 1; j < found.endIdx; j++) bodyLines.push(lines[j]);
+          if (found.beforeClose.trim()) bodyLines.push(found.beforeClose);
+          const tex = bodyLines.join("\n").trim();
+          if (tex) {
+            flushProse();
+            mathIndex += 1;
+            segments.push({ kind: "math", index: mathIndex, tex });
+            i = found.endIdx;
+            continue;
+          }
+        }
+      }
+
       prose.push(line);
     } else {
       const trimmed = line.trim();
@@ -3495,6 +3596,8 @@ export default class FolioReader extends View {
     this.ephemeralPins = new Map();
     this.mermaidCache = new Map();
     this.mermaidCardMode = new Map();
+    this.mathCache = new Map();
+    this.mathCardMode = new Map();
     this.inlineMmdPan = new Map();
     this.inlineMmdDrag = null;
     this.inlineLastDragMoved = false;
@@ -5137,6 +5240,138 @@ export default class FolioReader extends View {
   // - Never creates more than `lineLimit` GPUI elements or renders >4,000 chars per line
   // - Primary Copy button ALWAYS copies the exact displayed string (`shownCode`)
   // - If truncated by UI safety caps, shows an explicit warning banner and a separate `Copy all` button
+  getParsedMath(tex) {
+    const key = String(tex || "");
+    if (this.mathCache.has(key)) return this.mathCache.get(key);
+    const parsed = parseLatexMath(key);
+    if (this.mathCache.size >= 120) {
+      const oldest = this.mathCache.keys().next().value;
+      this.mathCache.delete(oldest);
+    }
+    this.mathCache.set(key, parsed);
+    return parsed;
+  }
+
+  renderMathCard(p, seg, turnKey, monoFont, mathFont) {
+    const L = this.L();
+    const keyMain = `${turnKey}-math-${seg.index}`;
+    const parsed = this.getParsedMath(seg.tex);
+    const canPreview = Boolean(parsed?.ok && parsed?.ast);
+    const showingSource = !canPreview || this.mathCardMode.get(keyMain) === "tex";
+    const copied = this.copiedKey === keyMain;
+    const doneTint = withAlpha(p.done, "24", p.hover);
+
+    return v_flex()
+      .id(`math-card-${keyMain}`)
+      .w_full()
+      .rounded(8)
+      .bg(p.cardBg)
+      .border(1)
+      .border_color(copied ? p.done : p.border)
+      .overflow_hidden()
+      .child(
+        h_flex()
+          .w_full()
+          .justify_end()
+          .items_center()
+          .gap(4)
+          .px(8)
+          .pt(4)
+          .when(canPreview, (el) =>
+            el.child(
+              h_flex()
+                .id(`btn-math-mode-${keyMain}`)
+                .h(18)
+                .px(6)
+                .rounded(4)
+                .items_center()
+                .cursor_pointer()
+                .text_size(10.5)
+                .text_color(showingSource ? p.accent : p.dim)
+                .hover((s) => s.bg(p.hover).text_color(p.fg))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  this.mathCardMode.set(keyMain, showingSource ? "preview" : "tex");
+                  cx.notify();
+                })
+                .child(showingSource ? L.mathPreview : L.mathSource)
+            )
+          )
+          .child(
+            h_flex()
+              .id(`btn-math-copy-${keyMain}`)
+              .h(18)
+              .px(7)
+              .rounded(4)
+              .items_center()
+              .cursor_pointer()
+              .text_size(10.5)
+              .when(copied, (b) => b.bg(doneTint).text_color(p.done).font_medium())
+              .when(!copied, (b) => b.text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.fg)))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.copyText(cx, keyMain, seg.tex))
+              .child(copied ? L.mathCopied : L.mathCopy)
+          )
+      )
+      .when(!showingSource, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .items_center()
+            .px(16)
+            .pt(1)
+            .pb(10)
+            .gap(8)
+            .child(
+              div()
+                .id(`math-body-${keyMain}`)
+                .flex_1()
+                .min_w(0)
+                .overflow_x_scrollbar()
+                .py(2)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .child(div().flex_1())
+                    .child(renderMathExpression(parsed, p, { fontSize: 18, monoFont, mathFont }))
+                    .child(div().flex_1())
+                )
+            )
+            .when(Boolean(parsed?.tag), (row) =>
+              row.child(
+                div()
+                  .flex_shrink_0()
+                  .text_size(12.5)
+                  .text_color(p.muted)
+                  .whitespace_nowrap()
+                  .child(`(${parsed.tag})`)
+              )
+            )
+        )
+      )
+      .when(showingSource, (el) =>
+        el.child(
+          v_flex()
+            .id(`math-src-${keyMain}`)
+            .w_full()
+            .overflow_x_scrollbar()
+            .px(14)
+            .pt(4)
+            .pb(10)
+            .gap(2)
+            .font_family(monoFont)
+            .text_size(12.5)
+            .text_color(p.fg)
+            .children(
+              String(seg.tex || "")
+                .split("\n")
+                .map((ln) => div().whitespace_nowrap().child(ln.length > 0 ? ln : " "))
+            )
+        )
+      );
+  }
+
   renderCodeCard(p, seg, turnKey, monoFont, lineLimit, allMermaidSegs = []) {
     const L = this.L();
     const keyMain = `${turnKey}-code-${seg.index}`;
@@ -5483,6 +5718,7 @@ export default class FolioReader extends View {
     this.ensureGpuiBaseThemeSynced(cx, p);
     const L = this.L();
     const monoFont = String(settings()?.font || "Cascadia Code");
+    const mathFont = resolveMathFont(herdrWindow()?.platform);
 
     if (props()?.mermaidViewer) {
       return this.renderMermaidViewer(p, L, monoFont, ov);
@@ -5558,11 +5794,17 @@ export default class FolioReader extends View {
     const rawVisibleSegments = this.mode === "codes" ? codeSegments : segments;
     const expandedSegments = [];
     for (const seg of rawVisibleSegments) {
-      if (seg.kind === "code") {
+      if (seg.kind === "code" || seg.kind === "math") {
         expandedSegments.push(seg);
       } else {
-        for (const chunkText of chunkProseForScroll(seg.text, linkRefFooter)) {
-          expandedSegments.push({ kind: "md", text: chunkText });
+        for (const sub of splitProseForMath(seg.text)) {
+          if (sub.kind === "rich_math") {
+            expandedSegments.push(sub);
+          } else {
+            for (const chunkText of chunkProseForScroll(sub.text, linkRefFooter)) {
+              expandedSegments.push({ kind: "md", text: chunkText });
+            }
+          }
         }
       }
     }
@@ -5595,6 +5837,17 @@ export default class FolioReader extends View {
           hotkeyShownCodes.set(seg.index, built.shownCode);
         }
         return measureChild(built.element);
+      }
+      if (seg.kind === "math") {
+        return measureChild(this.renderMathCard(p, seg, turnKey, monoFont, mathFont));
+      }
+      if (seg.kind === "rich_math") {
+        return measureChild(
+          div()
+            .id(`rich-math-${turnKey}-${p.shortHash}-${idx}`)
+            .w_full()
+            .child(renderRichMathBlock(seg, p, { monoFont, mathFont }))
+        );
       }
       return measureChild(
         div()

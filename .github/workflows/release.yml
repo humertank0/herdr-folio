@@ -50,6 +50,9 @@ jobs:
           if [ -f mods/folio/mermaid.js ]; then
             cp mods/folio/mermaid.js "$STAGE/mods/folio/"
           fi
+          if [ -f mods/folio/math.js ]; then
+            cp mods/folio/math.js "$STAGE/mods/folio/"
+          fi
           cp install.ps1 install.sh keys.json README.md README.zh-CN.md RECIPE.md LICENSE "$STAGE/"
           zip -r "herdr-folio-${TAG}.zip" "$STAGE"
 

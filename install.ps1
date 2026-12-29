@@ -40,7 +40,7 @@ if (Test-Path -LiteralPath $dstMod) {
 
 New-Item -ItemType Directory -Force -Path $dstMod | Out-Null
 
-foreach ($fileName in @("mod.json", "main.js", "mermaid.js", ".herdr-folio")) {
+foreach ($fileName in @("mod.json", "main.js", "mermaid.js", "math.js", ".herdr-folio")) {
     $srcFile = Join-Path $here "mods\folio\$fileName"
     $tmpFile = Join-Path $dstMod ".$fileName.tmp.$PID"
     $dstFile = Join-Path $dstMod $fileName
